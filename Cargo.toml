@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dreadnought-core",
+    "crates/dreadnought-radix",
+    "crates/dreadnought-autotune",
+    "crates/dreadnought-rsi",
+    "crates/dreadnought-sched",
+    "crates/dreadnought-speculate",
+    "crates/dreadnought-warden",
+    "crates/dreadnought-kernels",
+    "crates/dreadnought-ipc-client",
+    "crates/dreadnought-server",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
+authors = ["David Jackson <Atari-Katana>"]
+description = "Dreadnought 1.0: Pure-Rust SGLang-inspired inference engine with RSI & Speculative Decoding"
+
+[workspace.dependencies]
+# Internal Crates
+dreadnought-core = { path = "crates/dreadnought-core" }
+dreadnought-radix = { path = "crates/dreadnought-radix" }
+dreadnought-autotune = { path = "crates/dreadnought-autotune" }
+dreadnought-rsi = { path = "crates/dreadnought-rsi" }
+dreadnought-sched = { path = "crates/dreadnought-sched" }
+dreadnought-speculate = { path = "crates/dreadnought-speculate" }
+dreadnought-warden = { path = "crates/dreadnought-warden" }
+dreadnought-kernels = { path = "crates/dreadnought-kernels" }
+dreadnought-ipc-client = { path = "crates/dreadnought-ipc-client" }
+
+# GPU & Tensor Primitives (Pure Rust CUDA + Kernel DSL)
+cudarc = { version = "0.12", features = ["driver", "nvrtc", "f16", "cuda-12060"] }
+cubecl = { version = "0.3", features = ["cuda"] }
+half = { version = "2.4", features = ["bytemuck", "num-traits", "serde"] }
+bytemuck = { version = "1.19", features = ["derive"] }
+
+# Model Loading & Zero-Copy Storage
+memmap2 = "0.9"
+safetensors = "0.4"
+redb = "2.1"
+
+# Lock-Free Hot Path & Async Runtime
+tokio = { version = "1.41", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt"] }
+arc-swap = "1.7"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+smallvec = { version = "1.13", features = ["union", "const_generics", "serde"] }
+ahash = "0.8"
+
+# Server, Serialization & Diagnostics
+axum = { version = "0.7", features = ["macros", "http2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false
+
+[profile.bench]
+inherits = "release"
+debug = true

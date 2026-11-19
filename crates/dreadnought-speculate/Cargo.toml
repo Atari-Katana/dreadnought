@@ -1,0 +1,14 @@
+[package]
+name = "dreadnought-speculate"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+dreadnought-core = { workspace = true }
+dreadnought-sched = { workspace = true }
+smallvec = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

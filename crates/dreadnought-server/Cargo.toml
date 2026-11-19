@@ -1,0 +1,46 @@
+[package]
+name = "dreadnought-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dreadnought"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = [
+    "dep:cudarc",
+    "dreadnought-core/cuda",
+    "dreadnought-kernels/cuda",
+    "dreadnought-autotune/cuda",
+]
+
+[dependencies]
+cudarc = { workspace = true, optional = true }
+dreadnought-core = { workspace = true }
+dreadnought-kernels = { workspace = true }
+dreadnought-radix = { workspace = true }
+dreadnought-sched = { workspace = true }
+dreadnought-speculate = { workspace = true }
+dreadnought-autotune = { workspace = true }
+dreadnought-rsi = { workspace = true }
+dreadnought-warden = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
+crossbeam-channel = { workspace = true }
+parking_lot = { workspace = true }
+smallvec = { workspace = true }
+ahash = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+dreadnought-ipc-client = { workspace = true }

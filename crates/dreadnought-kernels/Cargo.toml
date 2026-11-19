@@ -1,0 +1,33 @@
+[package]
+name = "dreadnought-kernels"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[features]
+default = []
+cuda = ["dep:cudarc", "dreadnought-core/cuda"]
+cube = ["dep:cubecl"]
+
+[dependencies]
+dreadnought-core = { workspace = true }
+dreadnought-autotune = { workspace = true }
+dreadnought-sched = { workspace = true }
+dreadnought-speculate = { workspace = true }
+dreadnought-rsi = { workspace = true }
+dreadnought-warden = { workspace = true }
+cudarc = { workspace = true, optional = true }
+cubecl = { workspace = true, optional = true }
+arc-swap = { workspace = true }
+parking_lot = { workspace = true }
+ahash = { workspace = true }
+half = { workspace = true }
+bytemuck = { workspace = true }
+smallvec = { workspace = true }
+tokio-util = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+dreadnought-radix = { workspace = true }

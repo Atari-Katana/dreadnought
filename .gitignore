@@ -1,0 +1,18 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Runtime state, databases, and sockets
+.dreadnought-state/
+*.redb
+*.sock
+
+# Local model weights
+*.gguf
+*.safetensors
+
+# OS / editor artifacts
+.DS_Store
+*~
+*.swp
