@@ -6,7 +6,7 @@ pub mod schema_cache;
 pub mod top;
 
 pub use engine_bridge::{
-    spawn_full_engine, DreadnoughtBatchExecutor, LoadedModelArenas, ServerHandle,
+    spawn_full_engine, DreadnoughtBatchExecutor, LoadedModelArenas, ModelIdentity, ServerHandle,
 };
 pub use http::build_http_router;
 pub use protocol::{ByteLevelTokenizer, TelemetrySnapshot, TokenizerCodec};

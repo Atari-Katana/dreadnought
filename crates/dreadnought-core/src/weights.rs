@@ -351,18 +351,67 @@ fn map_safetensor_dtype(dt: safetensors::Dtype) -> Result<DType> {
     }
 }
 
+fn ggml_type_name(ggml_type: u32) -> &'static str {
+    match ggml_type {
+        0 => "GGML_TYPE_F32",
+        1 => "GGML_TYPE_F16",
+        2 => "GGML_TYPE_Q4_0",
+        3 => "GGML_TYPE_Q4_1",
+        6 => "GGML_TYPE_Q5_0",
+        7 => "GGML_TYPE_Q5_1",
+        8 => "GGML_TYPE_Q8_0",
+        9 => "GGML_TYPE_Q8_1",
+        10 => "GGML_TYPE_Q2_K",
+        11 => "GGML_TYPE_Q3_K",
+        12 => "GGML_TYPE_Q4_K",
+        13 => "GGML_TYPE_Q5_K",
+        14 => "GGML_TYPE_Q6_K",
+        15 => "GGML_TYPE_Q8_K",
+        16 => "GGML_TYPE_IQ2_XXS",
+        17 => "GGML_TYPE_IQ2_XS",
+        18 => "GGML_TYPE_IQ3_XXS",
+        19 => "GGML_TYPE_IQ1_S",
+        20 => "GGML_TYPE_IQ4_NL",
+        21 => "GGML_TYPE_IQ3_S",
+        22 => "GGML_TYPE_IQ2_S",
+        23 => "GGML_TYPE_IQ4_XS",
+        24 => "GGML_TYPE_I8",
+        25 => "GGML_TYPE_I16",
+        26 => "GGML_TYPE_I32",
+        27 => "GGML_TYPE_I64",
+        28 => "GGML_TYPE_F64",
+        29 => "GGML_TYPE_IQ1_M",
+        30 => "GGML_TYPE_BF16",
+        _ => "GGML_TYPE_UNKNOWN",
+    }
+}
+
 fn map_ggml_dtype(ggml_type: u32) -> Result<DType> {
     match ggml_type {
         0 => Ok(DType::F32),
         1 => Ok(DType::F16),
         8 => Ok(DType::Q8_0),
-        12 => Ok(DType::Q4KM), // GGML_TYPE_Q4_K
-        14 => Ok(DType::Q6K),  // GGML_TYPE_Q6_K (210-byte super-blocks)
+        10 => Ok(DType::Q2K),
+        11 => Ok(DType::Q3K),
+        12 => Ok(DType::Q4KM),   // GGML_TYPE_Q4_K
+        13 => Ok(DType::Q5K),    // GGML_TYPE_Q5_K
+        14 => Ok(DType::Q6K),    // GGML_TYPE_Q6_K (210-byte super-blocks)
+        16 => Ok(DType::IQ2XXS), // GGML_TYPE_IQ2_XXS
+        17 => Ok(DType::IQ2XS),  // GGML_TYPE_IQ2_XS
+        18 => Ok(DType::IQ3XXS), // GGML_TYPE_IQ3_XXS
+        19 => Ok(DType::IQ1S),   // GGML_TYPE_IQ1_S
+        21 => Ok(DType::IQ3S),   // GGML_TYPE_IQ3_S
+        22 => Ok(DType::IQ2S),   // GGML_TYPE_IQ2_S
+        23 => Ok(DType::IQ4XS),  // GGML_TYPE_IQ4_XS
         24 => Ok(DType::I8),
+        29 => Ok(DType::IQ1M),   // GGML_TYPE_IQ1_M
         30 => Ok(DType::BF16),
         other => Err(DreadnoughtError::WeightFormat {
             format: "GGUF",
-            reason: format!("unsupported GGML tensor type ID {other}"),
+            reason: format!(
+                "unsupported GGML tensor type {} (ID {other})",
+                ggml_type_name(other)
+            ),
         }),
     }
 }

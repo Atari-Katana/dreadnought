@@ -113,6 +113,59 @@ pub trait DraftModelRunner: Send + Sync {
         seq_id: u64,
         frontier: &[(u16, u32, u32)],
     ) -> dreadnought_core::Result<Vec<Vec<f32>>>;
+
+    /// Single-token greedy draft step returning the argmax token ID directly, allowing
+    /// GPU backends to run on-device argmax without copying full-vocab logits to host.
+    fn forward_draft_greedy_token(
+        &self,
+        seq_id: u64,
+        node_idx: u16,
+        token_id: u32,
+        pos: u32,
+    ) -> dreadnought_core::Result<u32> {
+        let batch = self.forward_draft_frontier(seq_id, &[(node_idx, token_id, pos)])?;
+        let Some(logits) = batch.first() else {
+            return Ok(0);
+        };
+        let mut best_idx = 0u32;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &val) in logits.iter().enumerate() {
+            if val > best_val {
+                best_val = val;
+                best_idx = idx as u32;
+            }
+        }
+        Ok(best_idx)
+    }
+
+    /// Prefills the draft model's KV/SSM state with prompt tokens `[start_pos .. start_pos + tokens.len())`
+    /// without computing logits. Default is a no-op for stateless/mock drafters.
+    fn prefill_draft_tokens(
+        &self,
+        seq_id: u64,
+        start_pos: u32,
+        tokens: &[u32],
+    ) -> dreadnought_core::Result<()> {
+        let _ = (seq_id, start_pos, tokens);
+        Ok(())
+    }
+
+    /// Commits the exact target-accepted tokens `[prefix_kv_len .. prefix_kv_len + accepted_tokens.len())`
+    /// into the draft model's canonical KV/SSM state so draft stays synchronized with target.
+    fn commit_draft_tokens(
+        &self,
+        seq_id: u64,
+        prefix_kv_len: u32,
+        accepted_tokens: &[u32],
+    ) -> dreadnought_core::Result<()> {
+        let _ = (seq_id, prefix_kv_len, accepted_tokens);
+        Ok(())
+    }
+
+    /// Reclaims or recycles per-sequence draft state for finished sequences. Default is a no-op.
+    fn retain_active_draft_sequences(&self, active_seq_ids: &[u64]) {
+        let _ = active_seq_ids;
+    }
 }
 
 /// Builds a breadth-first speculative token tree governed by live RSI `SpeculativeConfig`.
@@ -132,15 +185,30 @@ pub fn build_draft_tree<D: DraftModelRunner>(
     let mut frontier: SmallVec<[(u16, u32, u32); 16]> = SmallVec::new();
     frontier.push((0, root_token_id, root_pos));
 
+    let greedy = temperature <= 1e-5;
+    let inv_t = if greedy { 0.0 } else { 1.0 / temperature };
+
     for _depth in 0..spec_cfg.tree_depth {
         if frontier.is_empty() || tree.len() >= MAX_TREE_NODES {
             break;
         }
+        if greedy && frontier.len() == 1 {
+            let (parent_idx, tok_id, parent_pos) = frontier[0];
+            let parent_cum = tree.nodes[parent_idx as usize].cumulative_prob;
+            let allow = parent_idx == 0 || parent_cum >= spec_cfg.draft_confidence_floor;
+            let mut next_frontier: SmallVec<[(u16, u32, u32); 16]> = SmallVec::new();
+            if allow {
+                let best_idx =
+                    drafter.forward_draft_greedy_token(seq_id, parent_idx, tok_id, parent_pos)?;
+                if let Some(child_idx) = tree.push_child(parent_idx, best_idx, 1.0) {
+                    next_frontier.push((child_idx, best_idx, parent_pos + 1));
+                }
+            }
+            frontier = next_frontier;
+            continue;
+        }
         let logits_batch = drafter.forward_draft_frontier(seq_id, &frontier)?;
         let mut next_frontier: SmallVec<[(u16, u32, u32); 16]> = SmallVec::new();
-
-        let greedy = temperature <= 1e-5;
-        let inv_t = if greedy { 0.0 } else { 1.0 / temperature };
 
         for ((parent_idx, _, parent_pos), logits) in frontier.iter().copied().zip(logits_batch) {
             if tree.len() >= MAX_TREE_NODES {

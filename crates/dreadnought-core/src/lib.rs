@@ -72,8 +72,19 @@ mod tests {
     #[test]
     fn test_gguf_q6_k_and_q4_k_storage_sizes() {
         assert_eq!(DType::Q8_0.storage_bytes_for_numel(32), Some(34));
+        assert_eq!(DType::Q2K.storage_bytes_for_numel(256), Some(84));
+        assert_eq!(DType::Q3K.storage_bytes_for_numel(256), Some(110));
         assert_eq!(DType::Q4KM.storage_bytes_for_numel(256), Some(144));
+        assert_eq!(DType::Q5K.storage_bytes_for_numel(256), Some(176));
         assert_eq!(DType::Q6K.storage_bytes_for_numel(256), Some(210));
+        assert_eq!(DType::IQ1S.storage_bytes_for_numel(256), Some(50));
+        assert_eq!(DType::IQ1M.storage_bytes_for_numel(256), Some(56));
+        assert_eq!(DType::IQ2XXS.storage_bytes_for_numel(256), Some(66));
+        assert_eq!(DType::IQ2XS.storage_bytes_for_numel(256), Some(74));
+        assert_eq!(DType::IQ2S.storage_bytes_for_numel(256), Some(82));
+        assert_eq!(DType::IQ3XXS.storage_bytes_for_numel(256), Some(98));
+        assert_eq!(DType::IQ3S.storage_bytes_for_numel(256), Some(110));
+        assert_eq!(DType::IQ4XS.storage_bytes_for_numel(256), Some(136));
         assert_eq!(DType::Q6K.storage_bytes_for_numel(100), None);
     }
 

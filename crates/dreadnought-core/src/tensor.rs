@@ -8,9 +8,20 @@ pub enum DType {
     FP8E4M3,
     F32,
     I8,
+    Q2K,
+    Q3K,
     Q4KM,
+    Q5K,
     Q6K,
     Q8_0,
+    IQ1S,
+    IQ1M,
+    IQ2XXS,
+    IQ2XS,
+    IQ2S,
+    IQ3XXS,
+    IQ3S,
+    IQ4XS,
 }
 
 impl DType {
@@ -22,7 +33,42 @@ impl DType {
             DType::F16 | DType::BF16 => 2,
             DType::F32 => 4,
             // Block-quantized weight formats are dequantized in registers, never stored as raw KV scalars
-            DType::Q4KM | DType::Q6K | DType::Q8_0 => 2,
+            DType::Q2K
+            | DType::Q3K
+            | DType::Q4KM
+            | DType::Q5K
+            | DType::Q6K
+            | DType::Q8_0
+            | DType::IQ1S
+            | DType::IQ1M
+            | DType::IQ2XXS
+            | DType::IQ2XS
+            | DType::IQ2S
+            | DType::IQ3XXS
+            | DType::IQ3S
+            | DType::IQ4XS => 2,
+        }
+    }
+
+    /// Block element count and byte size for quantized formats, or `None` for scalar dtypes.
+    #[inline]
+    pub const fn quant_block_spec(self) -> Option<(usize, usize)> {
+        match self {
+            DType::Q8_0 => Some((32, 34)),
+            DType::Q2K => Some((256, 84)),
+            DType::Q3K => Some((256, 110)),
+            DType::Q4KM => Some((256, 144)),
+            DType::Q5K => Some((256, 176)),
+            DType::Q6K => Some((256, 210)),
+            DType::IQ1S => Some((256, 50)),
+            DType::IQ1M => Some((256, 56)),
+            DType::IQ2XXS => Some((256, 66)),
+            DType::IQ2XS => Some((256, 74)),
+            DType::IQ2S => Some((256, 82)),
+            DType::IQ3XXS => Some((256, 98)),
+            DType::IQ3S => Some((256, 110)),
+            DType::IQ4XS => Some((256, 136)),
+            DType::F16 | DType::BF16 | DType::FP8E4M3 | DType::F32 | DType::I8 => None,
         }
     }
 
@@ -33,31 +79,16 @@ impl DType {
             DType::FP8E4M3 | DType::I8 => Some(numel),
             DType::F16 | DType::BF16 => Some(numel * 2),
             DType::F32 => Some(numel * 4),
-            // Q8_0: 32 elements -> 34 bytes (2B f16 scale + 32 x i8 quants)
-            DType::Q8_0 => {
-                if numel % 32 != 0 {
-                    None
-                } else {
-                    Some((numel / 32) * 34)
+            other => match other.quant_block_spec() {
+                Some((block_elems, block_bytes)) => {
+                    if numel % block_elems != 0 {
+                        None
+                    } else {
+                        Some((numel / block_elems) * block_bytes)
+                    }
                 }
-            }
-            // Q4_K (Q4_K_M primary tensor format): 256 elements -> 144 bytes
-            // (2B d + 2B dmin + 12B packed 6-bit scales/mins + 128B 4-bit quants)
-            DType::Q4KM => {
-                if numel % 256 != 0 {
-                    None
-                } else {
-                    Some((numel / 256) * 144)
-                }
-            }
-            // Q6_K: 256 elements -> 210 bytes (128B ql + 64B qh + 16B i8 scales + 2B f16 d)
-            DType::Q6K => {
-                if numel % 256 != 0 {
-                    None
-                } else {
-                    Some((numel / 256) * 210)
-                }
-            }
+                None => None,
+            },
         }
     }
 }

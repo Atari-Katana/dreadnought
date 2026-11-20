@@ -299,12 +299,14 @@ impl ContinuousBatcher {
             let mut emitted: SmallVec<[u32; 8]> = SmallVec::new();
             let mut finish: Option<FinishReason> = None;
 
-            if let Some(ref mut cursor) = seq.grammar {
-                if !cursor.advance(sample.token_id) {
-                    finish = Some(FinishReason::Aborted);
-                } else {
-                    seq.tokens.push(sample.token_id);
-                    emitted.push(sample.token_id);
+            for tok in sample.iter_tokens() {
+                if let Some(ref mut cursor) = seq.grammar {
+                    if !cursor.advance(tok) {
+                        finish = Some(FinishReason::Aborted);
+                        break;
+                    }
+                    seq.tokens.push(tok);
+                    emitted.push(tok);
                     let jumped = cursor.take_jump_forward();
                     if !jumped.is_empty() {
                         seq.pending_jump_kv += jumped.len();
@@ -313,18 +315,32 @@ impl ContinuousBatcher {
                     }
                     if cursor.is_terminal() {
                         finish = Some(FinishReason::GrammarTerminal);
+                        break;
                     }
+                } else {
+                    seq.tokens.push(tok);
+                    emitted.push(tok);
                 }
-            } else {
-                seq.tokens.push(sample.token_id);
-                emitted.push(sample.token_id);
-            }
 
-            if finish.is_none() {
-                if seq.sampling.stop_token_ids.contains(&sample.token_id) {
+                if seq.sampling.stop_token_ids.contains(&tok) {
                     finish = Some(FinishReason::StopToken);
+                    break;
                 } else if seq.generated_len() >= seq.sampling.max_new_tokens {
                     finish = Some(FinishReason::MaxTokens);
+                    break;
+                }
+            }
+
+            // When speculative decoding emits `k > 1` tokens in one target pass, the first
+            // `k - 1` tokens (`extra_tokens.len()`) were already verified and committed into
+            // target KV/SSM state; advance `kv_computed_len` and ensure backing pages exist
+            // so the next decode step starts at the final bonus/resampled token only.
+            if finish.is_none() && !sample.extra_tokens.is_empty() {
+                let target_kv = (seq.kv_computed_len + sample.extra_tokens.len())
+                    .min(seq.tokens.len().saturating_sub(1));
+                if target_kv > seq.kv_computed_len {
+                    Self::ensure_kv_pages_for(&self.radix, self.tokens_per_page, seq, target_kv)?;
+                    seq.kv_computed_len = target_kv;
                 }
             }
 

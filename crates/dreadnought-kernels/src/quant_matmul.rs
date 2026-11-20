@@ -227,7 +227,23 @@ pub fn quantized_linear_f32(
     };
 
     match weight.view.dtype {
-        DType::F32 | DType::F16 | DType::Q8_0 | DType::Q4KM | DType::Q6K => {}
+        DType::F32
+        | DType::F16
+        | DType::BF16
+        | DType::Q8_0
+        | DType::Q2K
+        | DType::Q3K
+        | DType::Q4KM
+        | DType::Q5K
+        | DType::Q6K
+        | DType::IQ1S
+        | DType::IQ1M
+        | DType::IQ2XXS
+        | DType::IQ2XS
+        | DType::IQ2S
+        | DType::IQ3XXS
+        | DType::IQ3S
+        | DType::IQ4XS => {}
         _ => {
             return Err(KernelError::InvalidDimension(
                 "Unsupported weight DType in quantized_linear_f32",
@@ -447,7 +463,22 @@ fn compute_token_chunk(
                 }
             }
         }
-        _ => unreachable!("dtype validated before dispatch"),
+        other => {
+            let row_bytes = other
+                .storage_bytes_for_numel(in_features)
+                .expect("validated row byte length");
+            let mut deq = vec![0.0f32; in_features];
+            for n in 0..out_features {
+                let w_row = &raw_w[n * row_bytes..(n + 1) * row_bytes];
+                crate::ggml_quants::dequantize_row_to_f32(other, w_row, &mut deq)
+                    .expect("dequantize_row_to_f32");
+                let b = bias.map_or(0.0, |ba| ba.get(n));
+                for m in 0..chunk_tokens {
+                    let x_row = &x_chunk[m * in_features..(m + 1) * in_features];
+                    out_chunk[m * out_features + n] = dot_f32_row(&deq, x_row) + b;
+                }
+            }
+        }
     }
 }
 
@@ -534,7 +565,25 @@ fn compute_row_chunk(
                 }
             }
         }
-        _ => unreachable!("dtype validated before dispatch"),
+        other => {
+            let row_bytes = other
+                .storage_bytes_for_numel(in_features)
+                .expect("validated row byte length");
+            let mut deq = vec![0.0f32; in_features];
+            for n_local in 0..chunk_rows {
+                let n = row_start + n_local;
+                let w_row = &raw_w[n * row_bytes..(n + 1) * row_bytes];
+                crate::ggml_quants::dequantize_row_to_f32(other, w_row, &mut deq)
+                    .expect("dequantize_row_to_f32");
+                let b = bias.map_or(0.0, |ba| ba.get(n));
+                for m in 0..num_tokens {
+                    let x_row = &x[m * in_features..(m + 1) * in_features];
+                    if let Some(out_s) = out_slices[m].as_deref_mut() {
+                        out_s[n_local] = dot_f32_row(&deq, x_row) + b;
+                    }
+                }
+            }
+        }
     }
 }
 

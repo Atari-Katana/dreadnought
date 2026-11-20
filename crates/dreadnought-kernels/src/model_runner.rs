@@ -4,17 +4,13 @@ use crate::transformer::{
     commit_accepted_tree_kv_to_slab, forward_transformer_layer_f32, rmsnorm_hidden_f32,
     LayerBatchTopology, LayerScratch, TransformerArchConfig, TransformerLayerBindings,
 };
-use crate::weights::{
-    dequantize_q4_k_to_f32, dequantize_q6_k_to_f32, dequantize_q8_0_to_f32, DeviceTensorBinding,
-    WeightArena,
-};
+use crate::weights::{DeviceTensorBinding, WeightArena};
 use ahash::AHashMap;
 use dreadnought_core::{
-    BlockTable, DType, DreadnoughtError, KvSlabAllocator, MappedWeights, MetadataValue, PageId,
+    BlockTable, DreadnoughtError, KvSlabAllocator, MappedWeights, MetadataValue, PageId,
 };
 use dreadnought_speculate::{DraftModelRunner, PackedTreeBatch, TargetTreeRunner};
 use dreadnought_warden::PrefixKvPopulator;
-use half::f16;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -68,6 +64,48 @@ impl ModelWeights {
             vocab_size,
         })
     }
+}
+
+/// Extracts `general.architecture` from GGUF KV metadata, if present.
+pub fn detect_gguf_architecture(mapped: &MappedWeights) -> Option<&str> {
+    match mapped.metadata().get("general.architecture") {
+        Some(MetadataValue::String(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Validates that the GGUF architecture is genuinely supported by `LlamaQwenModelRunner`
+/// and extracts its `TransformerArchConfig`. Never mislabels hybrid architectures
+/// (such as `qwen35` Gated DeltaNet) as Llama or Qwen2.
+pub fn validate_supported_gguf_architecture(
+    mapped: &MappedWeights,
+    tokens_per_page: usize,
+) -> KernelResult<TransformerArchConfig> {
+    if let Some(arch) = detect_gguf_architecture(mapped) {
+        let lower = arch.to_ascii_lowercase();
+        if lower.starts_with("qwen35") || lower.starts_with("qwen3_5") {
+            return Err(KernelError::Core(DreadnoughtError::WeightFormat {
+                format: "GGUF",
+                reason: format!(
+                    "architecture '{arch}' requires hybrid Gated DeltaNet linear-attention + full-attention layers, which are not yet implemented in LlamaQwenModelRunner"
+                ),
+            }));
+        }
+        if lower != "llama" && lower != "qwen2" && lower != "qwen3" {
+            return Err(KernelError::Core(DreadnoughtError::WeightFormat {
+                format: "GGUF",
+                reason: format!(
+                    "unsupported GGUF architecture '{arch}'; supported dense architectures: llama, qwen2, qwen3"
+                ),
+            }));
+        }
+    }
+    arch_config_from_gguf_metadata(mapped, tokens_per_page).ok_or_else(|| {
+        KernelError::Core(DreadnoughtError::WeightFormat {
+            format: "GGUF",
+            reason: "missing required transformer dimension metadata (embedding_length, feed_forward_length, block_count, attention.head_count)".into(),
+        })
+    })
 }
 
 /// Auto-extracts `TransformerArchConfig` directly from GGUF KV metadata (`llama.*` or `qwen2.*`).
@@ -145,41 +183,15 @@ pub fn gather_token_embeddings_f32(
             return Err(KernelError::InvalidDimension("Token ID >= vocab_size"));
         }
         let dst = &mut out_hidden[row_idx * hidden_size..(row_idx + 1) * hidden_size];
-        match token_embd.view.dtype {
-            DType::F32 => {
-                let table_f32: &[f32] = bytemuck::cast_slice(raw_table);
-                dst.copy_from_slice(&table_f32[tok * hidden_size..(tok + 1) * hidden_size]);
-            }
-            DType::F16 => {
-                let table_f16: &[f16] = bytemuck::cast_slice(raw_table);
-                for (d, &v) in dst
-                    .iter_mut()
-                    .zip(&table_f16[tok * hidden_size..(tok + 1) * hidden_size])
-                {
-                    *d = v.to_f32();
-                }
-            }
-            DType::Q8_0 => {
-                let row_bytes = (hidden_size / 32) * 34;
-                let src_row = &raw_table[tok * row_bytes..(tok + 1) * row_bytes];
-                dequantize_q8_0_to_f32(src_row, dst)?;
-            }
-            DType::Q4KM => {
-                let row_bytes = (hidden_size / 256) * 144;
-                let src_row = &raw_table[tok * row_bytes..(tok + 1) * row_bytes];
-                dequantize_q4_k_to_f32(src_row, dst)?;
-            }
-            DType::Q6K => {
-                let row_bytes = (hidden_size / 256) * 210;
-                let src_row = &raw_table[tok * row_bytes..(tok + 1) * row_bytes];
-                dequantize_q6_k_to_f32(src_row, dst)?;
-            }
-            _ => {
-                return Err(KernelError::InvalidDimension(
-                    "Unsupported DType for token_embd.weight",
-                ))
-            }
-        }
+        let row_bytes = token_embd
+            .view
+            .dtype
+            .storage_bytes_for_numel(hidden_size)
+            .ok_or(KernelError::InvalidDimension(
+                "Unsupported DType or misaligned hidden_size for token_embd.weight",
+            ))?;
+        let src_row = &raw_table[tok * row_bytes..(tok + 1) * row_bytes];
+        crate::ggml_quants::dequantize_row_to_f32(token_embd.view.dtype, src_row, dst)?;
     }
     Ok(())
 }

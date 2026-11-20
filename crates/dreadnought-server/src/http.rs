@@ -63,8 +63,15 @@ pub fn build_http_router(handle: ServerHandle) -> Router {
         .with_state(handle)
 }
 
-async fn health_handler() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok", "engine": "dreadnought-1.0" }))
+async fn health_handler(State(handle): State<ServerHandle>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "ok",
+        "engine": "dreadnought-1.0",
+        "target_model": handle.model_identity.target_model,
+        "draft_model": handle.model_identity.draft_model,
+        "speculation_status": handle.model_identity.speculation_status,
+        "speculation_reason": handle.model_identity.speculation_reason,
+    }))
 }
 
 async fn telemetry_handler(State(handle): State<ServerHandle>) -> impl IntoResponse {
@@ -78,25 +85,30 @@ async fn openai_chat_handler(
     let prompt_cap: usize = req
         .messages
         .iter()
-        .map(|m| m.role.len() + m.content.len() + 6)
+        .map(|m| m.role.len() + m.content.len() + 28)
         .sum::<usize>()
-        + 14;
+        + 48;
     let mut formatted_prompt = String::with_capacity(prompt_cap);
     for msg in &req.messages {
-        formatted_prompt.push_str("<|");
+        formatted_prompt.push_str("<|im_start|>");
         formatted_prompt.push_str(&msg.role);
-        formatted_prompt.push_str("|>\n");
-        formatted_prompt.push_str(&msg.content);
         formatted_prompt.push('\n');
+        formatted_prompt.push_str(&msg.content);
+        formatted_prompt.push_str("<|im_end|>\n");
     }
-    formatted_prompt.push_str("<|assistant|>\n");
+    formatted_prompt.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
 
     let prompt_tokens = handle.tokenizer.encode(&formatted_prompt);
     let prompt_len = prompt_tokens.len();
+    let mut stop_ids = SmallVec::<[u32; 4]>::from_slice(&req.stop_token_ids);
+    if stop_ids.is_empty() && handle.tokenizer.vocab_size() >= 248_047 {
+        stop_ids.push(248_046); // <|im_end|>
+        stop_ids.push(248_044); // <|endoftext|>
+    }
     let sampling = SamplingParams {
         max_new_tokens: req.max_tokens.max(1),
         temperature: req.temperature.max(0.0),
-        stop_token_ids: SmallVec::from_slice(&req.stop_token_ids),
+        stop_token_ids: stop_ids,
     };
 
     let (seq_id, mut delta_rx) =

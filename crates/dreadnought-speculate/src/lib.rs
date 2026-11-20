@@ -9,7 +9,9 @@ pub use engine::{
 };
 pub use mask::{PackedSeqSlice, PackedTreeBatch};
 pub use tree::{build_draft_tree, DraftModelRunner, DraftNode, DraftTree, MAX_TREE_NODES};
-pub use verify::{verify_draft_tree, DeterministicRng, VerificationOutcome};
+pub use verify::{
+    verify_draft_tree, verify_draft_tree_greedy, DeterministicRng, VerificationOutcome,
+};
 
 #[cfg(test)]
 mod tests {

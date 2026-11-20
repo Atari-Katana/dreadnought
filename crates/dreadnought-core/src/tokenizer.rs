@@ -240,6 +240,56 @@ impl GgufTokenizer {
         self.kind
     }
 
+    /// Validates that two GGUF tokenizers share an identical vocabulary size,
+    /// identical token-to-ID mapping across all entries, and compatible EOS IDs.
+    /// Equal `vocab_size` alone is NOT sufficient for speculative decoding.
+    pub fn verify_compatible_with(&self, draft: &GgufTokenizer) -> Result<()> {
+        if self.vocab_size() != draft.vocab_size() {
+            return Err(DreadnoughtError::WeightFormat {
+                format: "GGUF Tokenizer",
+                reason: format!(
+                    "target/draft vocab_size mismatch: target={} vs draft={}",
+                    self.vocab_size(),
+                    draft.vocab_size()
+                ),
+            });
+        }
+        if let (Some(t_eos), Some(d_eos)) = (self.eos_id, draft.eos_id) {
+            if t_eos != d_eos {
+                return Err(DreadnoughtError::WeightFormat {
+                    format: "GGUF Tokenizer",
+                    reason: format!(
+                        "target/draft eos_token_id mismatch: target={t_eos} vs draft={d_eos}"
+                    ),
+                });
+            }
+        }
+        for (tok, &target_id) in &self.token_to_id {
+            match draft.token_to_id.get(tok) {
+                Some(&draft_id) if draft_id == target_id => {}
+                Some(&draft_id) => {
+                    return Err(DreadnoughtError::WeightFormat {
+                        format: "GGUF Tokenizer",
+                        reason: format!(
+                            "target/draft token ID mismatch for {:?}: target={target_id} vs draft={draft_id}",
+                            tok
+                        ),
+                    });
+                }
+                None => {
+                    return Err(DreadnoughtError::WeightFormat {
+                        format: "GGUF Tokenizer",
+                        reason: format!(
+                            "draft tokenizer missing target token {:?} (id={target_id})",
+                            tok
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Encodes `text` with explicit control over whether Special/Control tokens (`<|im_start|>`, etc.)
     /// are parsed as atomic tags (`allow_special == true`) or literal user text (`false`).
     pub fn encode_with_options(

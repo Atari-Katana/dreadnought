@@ -70,10 +70,7 @@ mod tests {
                 } else {
                     100 + (plan.step_id as u32)
                 };
-                sampled.push(SampledToken {
-                    seq_id: seq.seq_id,
-                    token_id: chosen,
-                });
+                sampled.push(SampledToken::single(seq.seq_id, chosen));
             }
             Ok(BatchOutput {
                 step_id: plan.step_id,
@@ -419,5 +416,74 @@ mod tests {
         let rendered = codec.decode(&transcript);
         let v: serde_json::Value = serde_json::from_str(&rendered).unwrap();
         assert_eq!(v["tags"], serde_json::json!(["rust", "cuda"]));
+    }
+
+    #[test]
+    fn test_multi_token_speculative_emission_advances_kv_and_respects_stop_tokens() {
+        let (radix, state) = make_harness(16);
+        let cfg = SchedulerConfig {
+            max_running_seqs: 4,
+            max_batch_tokens: 16,
+            vocab_size: 256,
+        };
+        let mut batcher = ContinuousBatcher::new(cfg, radix, state);
+        let mut plan = BatchPlan::with_capacity(4, 16, 8);
+
+        let (tx, rx) = unbounded();
+        batcher.enqueue(InferenceRequest {
+            seq_id: 42,
+            prompt_tokens: vec![1, 2, 3],
+            sampling: SamplingParams {
+                max_new_tokens: 10,
+                temperature: 0.0,
+                stop_token_ids: smallvec![99],
+            },
+            grammar: None,
+            response_tx: tx,
+        });
+
+        // 1. Prefill [1, 2, 3] -> emits first token 10
+        batcher.build_next_batch(&mut plan).unwrap();
+        assert_eq!(plan.input_tokens, vec![1, 2, 3]);
+        batcher
+            .commit_batch_output(&BatchOutput {
+                step_id: plan.step_id,
+                sampled: vec![SampledToken::single(42, 10)],
+            })
+            .unwrap();
+        let d0 = rx.try_recv().unwrap();
+        assert_eq!(d0.new_tokens.as_slice(), &[10]);
+        assert_eq!(d0.finish_reason, None);
+
+        // 2. Decode step with root=10 -> speculative engine emits 3 tokens [11, 12, 13]
+        batcher.build_next_batch(&mut plan).unwrap();
+        assert_eq!(plan.input_tokens, vec![10]);
+        assert_eq!(plan.sequences[0].seq_kv_len, 4);
+        batcher
+            .commit_batch_output(&BatchOutput {
+                step_id: plan.step_id,
+                sampled: vec![SampledToken::from_emitted(42, &[11, 12, 13]).unwrap()],
+            })
+            .unwrap();
+        let d1 = rx.try_recv().unwrap();
+        assert_eq!(d1.new_tokens.as_slice(), &[11, 12, 13]);
+        assert_eq!(d1.finish_reason, None);
+
+        // 3. Next decode step MUST schedule ONLY the uncomputed bonus token 13 at pos 6 (seq_kv_len=7)
+        batcher.build_next_batch(&mut plan).unwrap();
+        assert_eq!(plan.input_tokens, vec![13]);
+        assert_eq!(plan.positions, vec![6]);
+        assert_eq!(plan.sequences[0].seq_kv_len, 7);
+
+        // 4. Mid-emission stop token [14, 99, 15] must stop at 99 and NOT emit 15
+        batcher
+            .commit_batch_output(&BatchOutput {
+                step_id: plan.step_id,
+                sampled: vec![SampledToken::from_emitted(42, &[14, 99, 15]).unwrap()],
+            })
+            .unwrap();
+        let d2 = rx.try_recv().unwrap();
+        assert_eq!(d2.new_tokens.as_slice(), &[14, 99]);
+        assert_eq!(d2.finish_reason, Some(FinishReason::StopToken));
     }
 }

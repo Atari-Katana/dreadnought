@@ -1,23 +1,31 @@
 pub mod bench_runner;
 pub mod cube_ops;
 #[cfg(feature = "cuda")]
+pub mod cuda_qwen35;
+#[cfg(feature = "cuda")]
 pub mod cuda_runner;
 pub mod cuda_src;
 pub mod error;
+pub mod ggml_quants;
+pub mod iq_tables;
 pub mod model_runner;
 pub mod ops;
 pub mod ptx_registry;
 pub mod quant_matmul;
+pub mod qwen35_runner;
 pub mod rsi_runner;
 pub mod transformer;
 pub mod weights;
 
 pub use bench_runner::LiveKernelBenchRunner;
+#[cfg(feature = "cuda")]
+pub use cuda_qwen35::{CudaIqTables, CudaQwen35Runner};
 pub use cuda_src::DREADNOUGHT_NVRTC_SOURCE;
 pub use error::{KernelError, KernelResult};
 pub use model_runner::{
-    arch_config_from_gguf_metadata, gather_token_embeddings_f32, DualModelPrefixKvPopulator,
-    LlamaQwenModelRunner, ModelWeights,
+    arch_config_from_gguf_metadata, detect_gguf_architecture, gather_token_embeddings_f32,
+    validate_supported_gguf_architecture, DualModelPrefixKvPopulator, LlamaQwenModelRunner,
+    ModelWeights,
 };
 pub use ops::{
     apply_vocab_bitmask_in_place, fused_rmsnorm_rope_f32, fused_swiglu_f32,
@@ -26,6 +34,9 @@ pub use ops::{
 pub use ptx_registry::{CompiledPtxArtifact, PtxHotRegistry};
 pub use quant_matmul::{
     dot_q4_k_row, dot_q6_k_row, dot_q8_0_row, quantized_linear_f32, QUANT_MATMUL_CUDA_SRC,
+};
+pub use qwen35_runner::{
+    Qwen35ArchConfig, Qwen35HybridModelRunner, Qwen35ModelWeights, Qwen35SeqState, SsmLayerState,
 };
 pub use rsi_runner::LiveModelSandboxReplayRunner;
 pub use transformer::{

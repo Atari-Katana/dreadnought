@@ -59,6 +59,49 @@ pub struct VerificationOutcome {
     pub num_draft_accepted: usize,
 }
 
+/// Verifies a `DraftTree` directly from pre-computed per-node greedy argmax token IDs
+/// (zero host logit copies when the target runner supports GPU-side argmax).
+pub fn verify_draft_tree_greedy(
+    tree: &DraftTree,
+    greedy_tokens_per_node: &[u32],
+) -> VerificationOutcome {
+    assert_eq!(
+        tree.len(),
+        greedy_tokens_per_node.len(),
+        "greedy_tokens_per_node must match DraftTree node count"
+    );
+    let mut emitted_tokens: SmallVec<[u32; 8]> = SmallVec::new();
+    let mut accepted_kv_nodes: SmallVec<[u16; 8]> = SmallVec::new();
+    accepted_kv_nodes.push(0); // Root's KV projection is always valid & committed
+    let mut curr_idx: u16 = 0;
+    let mut draft_accepted = 0usize;
+
+    loop {
+        let greedy_tok = greedy_tokens_per_node[curr_idx as usize];
+        let matched_child = tree.nodes[curr_idx as usize]
+            .children
+            .iter()
+            .copied()
+            .find(|&c_idx| tree.nodes[c_idx as usize].token_id == greedy_tok);
+
+        emitted_tokens.push(greedy_tok);
+        match matched_child {
+            Some(child_idx) => {
+                draft_accepted += 1;
+                accepted_kv_nodes.push(child_idx);
+                curr_idx = child_idx;
+            }
+            None => break,
+        }
+    }
+
+    VerificationOutcome {
+        emitted_tokens,
+        accepted_kv_node_indices: accepted_kv_nodes,
+        num_draft_accepted: draft_accepted,
+    }
+}
+
 /// Verifies a `DraftTree` against target model logits `[tree.len()][vocab_size]`.
 pub fn verify_draft_tree(
     tree: &DraftTree,

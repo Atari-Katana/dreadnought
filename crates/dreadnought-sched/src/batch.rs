@@ -1,5 +1,6 @@
 use crate::request::SeqId;
 use dreadnought_core::PageId;
+use smallvec::SmallVec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScheduledKind {
@@ -87,10 +88,40 @@ impl BatchPlan {
 }
 
 /// GPU output returned per `emits_sample == true` sequence after forward + rejection/categorical sample.
-#[derive(Clone, Copy, Debug)]
+/// Supports both single-token decode (`extra_tokens` empty) and multi-token speculative emission
+/// (`token_id` followed by `extra_tokens`, where `extra_tokens.len()` accepted draft tokens were
+/// already verified and committed into the target's KV/SSM state).
+#[derive(Clone, Debug)]
 pub struct SampledToken {
     pub seq_id: SeqId,
     pub token_id: u32,
+    pub extra_tokens: SmallVec<[u32; 7]>,
+}
+
+impl SampledToken {
+    #[inline]
+    pub fn single(seq_id: SeqId, token_id: u32) -> Self {
+        Self {
+            seq_id,
+            token_id,
+            extra_tokens: SmallVec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn from_emitted(seq_id: SeqId, emitted: &[u32]) -> Option<Self> {
+        let (&first, rest) = emitted.split_first()?;
+        Some(Self {
+            seq_id,
+            token_id: first,
+            extra_tokens: SmallVec::from_slice(rest),
+        })
+    }
+
+    #[inline]
+    pub fn iter_tokens(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(self.token_id).chain(self.extra_tokens.iter().copied())
+    }
 }
 
 #[derive(Clone, Debug, Default)]

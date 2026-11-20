@@ -15,8 +15,8 @@ use dreadnought_sched::{
     SampledToken, SamplingParams, ScheduledKind, SchedulerConfig, TokenDelta, VocabBitmask,
 };
 use dreadnought_speculate::{
-    DraftModelRunner, PackedTreeBatch, SpecDecodeRequest, SpeculativeDecodeEngine,
-    SpeculativeTelemetry, TargetTreeRunner,
+    DraftModelRunner, SpecDecodeRequest, SpeculativeDecodeEngine, SpeculativeTelemetry,
+    TargetTreeRunner,
 };
 use dreadnought_warden::{IdleWarden, WardenMetrics};
 use smallvec::SmallVec;
@@ -151,15 +151,24 @@ impl<
 
         let mut sampled = Vec::with_capacity(plan.sequences.len());
         let mut spec_reqs = Vec::with_capacity(plan.sequences.len());
-        let mut prefill_seqs: Vec<usize> = Vec::new();
-        let mut prefill_batch: Option<PackedTreeBatch> = None;
+        let mut prefill_seqs: Vec<(usize, Vec<f32>)> = Vec::new();
+
+        let active_seq_ids: SmallVec<[u64; 16]> = plan.sequences.iter().map(|s| s.seq_id).collect();
+        self.spec_engine
+            .target()
+            .retain_active_sequences(&active_seq_ids);
+        self.spec_engine
+            .drafter()
+            .retain_active_draft_sequences(&active_seq_ids);
+
+        let spec_enabled = self.spec_engine.is_spec_enabled();
 
         for (seq_idx, seq) in plan.sequences.iter().enumerate() {
-            if !seq.emits_sample {
-                continue;
-            }
             match seq.kind {
                 ScheduledKind::DecodeStep => {
+                    if !seq.emits_sample {
+                        continue;
+                    }
                     let root_tok = plan.input_tokens[seq.token_offset as usize];
                     spec_reqs.push(SpecDecodeRequest {
                         seq_id: seq.seq_id,
@@ -169,34 +178,71 @@ impl<
                         bitmask: decoded_masks.get(seq_idx).and_then(|m| m.as_ref()),
                     });
                 }
-                ScheduledKind::PrefillChunk {
-                    is_last_chunk: true,
-                } => {
-                    let last_in_tok =
-                        plan.input_tokens[(seq.token_offset + seq.num_tokens - 1) as usize];
-                    let dt = dreadnought_speculate::DraftTree::new_root(last_in_tok);
-                    let pb = prefill_batch
-                        .get_or_insert_with(|| PackedTreeBatch::with_capacity(plan.sequences.len()));
-                    pb.append_tree(seq.seq_id, seq.seq_kv_len.saturating_sub(1), &dt);
-                    prefill_seqs.push(seq_idx);
+                ScheduledKind::PrefillChunk { is_last_chunk } => {
+                    let start = seq.token_offset as usize;
+                    let count = seq.num_tokens as usize;
+                    let chunk_start_pos = seq.seq_kv_len.saturating_sub(seq.num_tokens);
+                    let need_logits = is_last_chunk && seq.emits_sample;
+                    let chunk_tokens = &plan.input_tokens[start..start + count];
+                    if need_logits && seq.bitmask_row.is_none() && seq.temperature <= 1e-5 {
+                        let chosen = self.spec_engine.target().prefill_tokens_greedy(
+                            seq.seq_id,
+                            chunk_start_pos,
+                            chunk_tokens,
+                        )?;
+                        if spec_enabled {
+                            self.spec_engine.drafter().prefill_draft_tokens(
+                                seq.seq_id,
+                                chunk_start_pos,
+                                chunk_tokens,
+                            )?;
+                        }
+                        sampled.push(SampledToken::single(seq.seq_id, chosen));
+
+                        let trace_id = self.trace_seq.fetch_add(1, Ordering::Relaxed);
+                        if trace_id % 4 == 0 {
+                            let mut anchors = SmallVec::new();
+                            anchors.push((chosen, 0.0f32));
+                            self.trace_ring.record(WorkloadTrace {
+                                trace_id,
+                                prompt_tokens: chunk_tokens.to_vec(),
+                                target_decode_steps: 16,
+                                observed_alpha: self
+                                    .spec_engine
+                                    .telemetry()
+                                    .acceptance_rate_alpha()
+                                    as f32,
+                                golden_logit_anchors: anchors,
+                            });
+                        }
+                    } else {
+                        let last_logits = self.spec_engine.target().prefill_tokens(
+                            seq.seq_id,
+                            chunk_start_pos,
+                            chunk_tokens,
+                            need_logits,
+                        )?;
+                        if spec_enabled {
+                            self.spec_engine.drafter().prefill_draft_tokens(
+                                seq.seq_id,
+                                chunk_start_pos,
+                                chunk_tokens,
+                            )?;
+                        }
+                        if need_logits {
+                            prefill_seqs.push((
+                                seq_idx,
+                                last_logits.unwrap_or_else(|| vec![0.0f32; self.vocab_size]),
+                            ));
+                        }
+                    }
                 }
-                ScheduledKind::PrefillChunk {
-                    is_last_chunk: false,
-                } => {}
             }
         }
 
-        if let Some(ref prefill_batch) = prefill_batch {
-            let mut batch_logits_iter = self
-                .spec_engine
-                .target()
-                .verify_packed_trees(prefill_batch)?
-                .into_iter();
-            for &seq_idx in &prefill_seqs {
+        if !prefill_seqs.is_empty() {
+            for (seq_idx, mut logits_vec) in prefill_seqs {
                 let seq = &plan.sequences[seq_idx];
-                let mut logits_vec = batch_logits_iter
-                    .next()
-                    .unwrap_or_else(|| vec![0.0f32; self.vocab_size]);
                 if seq.bitmask_row.is_some() {
                     apply_vocab_bitmask_in_place(
                         &mut logits_vec,
@@ -213,10 +259,7 @@ impl<
                     })?;
                 }
                 let chosen = argmax_slice(&logits_vec);
-                sampled.push(SampledToken {
-                    seq_id: seq.seq_id,
-                    token_id: chosen,
-                });
+                sampled.push(SampledToken::single(seq.seq_id, chosen));
 
                 let trace_id = self.trace_seq.fetch_add(1, Ordering::Relaxed);
                 if trace_id % 4 == 0 {
@@ -242,11 +285,8 @@ impl<
         if !spec_reqs.is_empty() {
             let spec_outcomes = self.spec_engine.step_decode_batch(&spec_reqs)?;
             for out in spec_outcomes {
-                if let Some(&first_tok) = out.emitted_tokens.first() {
-                    sampled.push(SampledToken {
-                        seq_id: out.seq_id,
-                        token_id: first_tok,
-                    });
+                if let Some(st) = SampledToken::from_emitted(out.seq_id, &out.emitted_tokens) {
+                    sampled.push(st);
                 }
             }
         }
@@ -288,6 +328,28 @@ impl<B: KernelBenchRunner + 'static> AutotuneStatsProvider for AutotuneEngine<B>
     }
 }
 
+/// Explicit runtime identity for `/health` reporting.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ModelIdentity {
+    pub target_model: Option<String>,
+    pub draft_model: Option<String>,
+    /// One of `"active"`, `"target_only"`, `"disabled"`, or `"unavailable"`.
+    pub speculation_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speculation_reason: Option<String>,
+}
+
+impl Default for ModelIdentity {
+    fn default() -> Self {
+        Self {
+            target_model: None,
+            draft_model: None,
+            speculation_status: "target_only".to_string(),
+            speculation_reason: None,
+        }
+    }
+}
+
 /// Shared cloneable handle injected into Axum handlers and the Unix Domain Socket listener.
 #[derive(Clone)]
 pub struct ServerHandle {
@@ -300,6 +362,7 @@ pub struct ServerHandle {
     pub spec_telemetry: Arc<SpeculativeTelemetry>,
     pub warden_metrics: Arc<WardenMetrics>,
     pub autotune_stats: Arc<dyn AutotuneStatsProvider>,
+    pub model_identity: Arc<ModelIdentity>,
 }
 
 impl ServerHandle {
@@ -447,6 +510,7 @@ where
         spec_telemetry: executor.spec_engine.telemetry().clone(),
         warden_metrics: warden.metrics().clone(),
         autotune_stats: executor.autotuner.clone(),
+        model_identity: Arc::new(ModelIdentity::default()),
     };
     (handle, overlap_thread)
 }

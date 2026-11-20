@@ -1,6 +1,8 @@
 use crate::mask::PackedTreeBatch;
 use crate::tree::{build_draft_tree, DraftModelRunner, DraftTree};
-use crate::verify::{verify_draft_tree, DeterministicRng, VerificationOutcome};
+use crate::verify::{
+    verify_draft_tree, verify_draft_tree_greedy, DeterministicRng, VerificationOutcome,
+};
 use dreadnought_core::{EngineState, Result};
 use dreadnought_sched::VocabBitmask;
 use parking_lot::Mutex;
@@ -14,6 +16,27 @@ pub trait TargetTreeRunner: Send + Sync {
     /// `[total_packed_nodes][vocab_size]` across all packed trees in the batch.
     fn verify_packed_trees(&self, packed: &PackedTreeBatch) -> Result<Vec<Vec<f32>>>;
 
+    /// Executes a single target forward pass over `packed`, returning per-node greedy
+    /// argmax token IDs `[total_packed_nodes]` directly (allowing GPU backends to run
+    /// on-device argmax and avoid copying full-vocab logits over PCIe).
+    fn verify_packed_trees_greedy(&self, packed: &PackedTreeBatch) -> Result<Vec<u32>> {
+        let logits_batch = self.verify_packed_trees(packed)?;
+        Ok(logits_batch
+            .iter()
+            .map(|logits| {
+                let mut best_idx = 0u32;
+                let mut best_val = f32::NEG_INFINITY;
+                for (idx, &val) in logits.iter().enumerate() {
+                    if val > best_val {
+                        best_val = val;
+                        best_idx = idx as u32;
+                    }
+                }
+                best_idx
+            })
+            .collect())
+    }
+
     /// Compacts the winning `accepted_kv_node_indices` from temporary tree verification scratch
     /// into the sequence's canonical KV `BlockTable`, discarding rejected sibling KV slots.
     fn commit_accepted_kv_path(
@@ -22,6 +45,59 @@ pub trait TargetTreeRunner: Send + Sync {
         prefix_kv_len: u32,
         accepted_kv_node_indices: &[u16],
     ) -> Result<()>;
+
+    /// Fast-path contiguous prefill for `[start_pos .. start_pos + tokens.len())`.
+    /// Computes and returns logits ONLY for the final token when `return_last_logits` is true
+    /// (allowing backends to skip the LM head and D2D state snapshots on intermediate tokens).
+    fn prefill_tokens(
+        &self,
+        seq_id: u64,
+        start_pos: u32,
+        tokens: &[u32],
+        return_last_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let mut last_logits = None;
+        for (offset, &tok) in tokens.iter().enumerate() {
+            let pos = start_pos + offset as u32;
+            let dt = DraftTree::new_root(tok);
+            let mut pb = PackedTreeBatch::with_capacity(1);
+            pb.append_tree(seq_id, pos, &dt);
+            let mut logits_vec = self.verify_packed_trees(&pb)?;
+            self.commit_accepted_kv_path(seq_id, pos, &[0])?;
+            if return_last_logits && offset + 1 == tokens.len() {
+                last_logits = logits_vec.pop();
+            }
+        }
+        Ok(last_logits)
+    }
+
+    /// Fast-path contiguous prefill for `[start_pos .. start_pos + tokens.len())` returning
+    /// only the final token's greedy argmax token ID (avoiding full-vocab logit copies).
+    fn prefill_tokens_greedy(
+        &self,
+        seq_id: u64,
+        start_pos: u32,
+        tokens: &[u32],
+    ) -> Result<u32> {
+        let logits = self
+            .prefill_tokens(seq_id, start_pos, tokens, true)?
+            .unwrap_or_default();
+        let mut best_idx = 0u32;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &val) in logits.iter().enumerate() {
+            if val > best_val {
+                best_val = val;
+                best_idx = idx as u32;
+            }
+        }
+        Ok(best_idx)
+    }
+
+    /// Reclaims or recycles per-sequence device state (KV cache, SSM recurrent state) for
+    /// sequences no longer present in `active_seq_ids`. Default is a no-op.
+    fn retain_active_sequences(&self, active_seq_ids: &[u64]) {
+        let _ = active_seq_ids;
+    }
 }
 
 /// Lock-free rolling telemetry counters read by `dreadnought-rsi` and `dreadnought-warden`.
@@ -101,6 +177,16 @@ impl<D: DraftModelRunner, T: TargetTreeRunner> SpeculativeDecodeEngine<D, T> {
         &self.target
     }
 
+    #[inline]
+    pub fn drafter(&self) -> &Arc<D> {
+        &self.drafter
+    }
+
+    #[inline]
+    pub fn is_spec_enabled(&self) -> bool {
+        self.engine_state.active_policy.load().spec.enabled
+    }
+
     /// Executes a full multi-sequence speculative decode step.
     pub fn step_decode_batch(
         &self,
@@ -116,20 +202,41 @@ impl<D: DraftModelRunner, T: TargetTreeRunner> SpeculativeDecodeEngine<D, T> {
         let mut packed = PackedTreeBatch::with_capacity(requests.len());
 
         for req in requests {
-            let tree = build_draft_tree(
-                self.drafter.as_ref(),
-                req.seq_id,
-                req.root_token_id,
-                req.prefix_kv_len,
-                req.temperature,
-                spec_cfg,
-            )?;
+            let tree = if req.bitmask.is_some() {
+                // Constrained FSM grammar transitions must advance 1 token per step.
+                DraftTree::new_root(req.root_token_id)
+            } else {
+                build_draft_tree(
+                    self.drafter.as_ref(),
+                    req.seq_id,
+                    req.root_token_id,
+                    req.prefix_kv_len,
+                    req.temperature,
+                    spec_cfg,
+                )?
+            };
             packed.append_tree(req.seq_id, req.prefix_kv_len, &tree);
             trees.push(tree);
         }
 
-        let all_target_logits = self.target.verify_packed_trees(&packed)?;
-        let outcomes: Vec<VerificationOutcome> = {
+        let all_greedy_unmasked = requests
+            .iter()
+            .all(|req| req.temperature <= 1e-5 && req.bitmask.is_none());
+
+        let outcomes: Vec<VerificationOutcome> = if all_greedy_unmasked {
+            let all_greedy_tokens = self.target.verify_packed_trees_greedy(&packed)?;
+            trees
+                .iter()
+                .enumerate()
+                .map(|(idx, tree)| {
+                    let slice = &packed.slices[idx];
+                    let start = slice.token_offset as usize;
+                    let end = start + (slice.num_nodes as usize);
+                    verify_draft_tree_greedy(tree, &all_greedy_tokens[start..end])
+                })
+                .collect()
+        } else {
+            let all_target_logits = self.target.verify_packed_trees(&packed)?;
             let mut rng = self.rng.lock();
             requests
                 .iter()
@@ -159,6 +266,20 @@ impl<D: DraftModelRunner, T: TargetTreeRunner> SpeculativeDecodeEngine<D, T> {
                 req.prefix_kv_len,
                 &outcome.accepted_kv_node_indices,
             )?;
+
+            if spec_cfg.enabled {
+                let mut accepted_toks: SmallVec<[u32; 8]> = SmallVec::new();
+                for &node_idx in &outcome.accepted_kv_node_indices {
+                    if let Some(node) = tree.nodes.get(node_idx as usize) {
+                        accepted_toks.push(node.token_id);
+                    }
+                }
+                self.drafter.commit_draft_tokens(
+                    req.seq_id,
+                    req.prefix_kv_len,
+                    &accepted_toks,
+                )?;
+            }
 
             let max_depth_in_tree = tree
                 .nodes
