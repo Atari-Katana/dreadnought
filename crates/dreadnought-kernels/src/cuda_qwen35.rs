@@ -67,6 +67,12 @@ const CUDA_QWEN35_KERNEL_NAMES: &[&str] = &[
     "dn_q35_k_norm_rope_store_f16",
     "dn_q35_gqa_attn_gated_f16kv_f32",
     "dn_q35_argmax_batch_f32",
+    // Q8_1 activation quantizer + __dp4a INT8 GEMV kernels
+    "dn_q35_quantize_q8_1_f32",
+    "dn_q35_gemv_iq3_xxs_q8_1_f32",
+    "dn_q35_gemv_iq3_s_q8_1_f32",
+    "dn_q35_gemv_q8_0_q8_1_f32",
+    "dn_q35_gemv_q4_k_q8_1_f32",
 ];
 
 const CUDA_QWEN35_COMBINED_SRC: &str = concat!(
@@ -109,6 +115,8 @@ const CUDA_QWEN35_COMBINED_SRC: &str = concat!(
     include_str!("cuda_qwen35_kernels/full_attn_gqa_gate.cu"),
     "\n",
     include_str!("cuda_qwen35_kernels/argmax_f32.cu"),
+    "\n",
+    include_str!("cuda_qwen35_kernels/gemv_dp4a_q8_1.cu"),
     "\n",
 );
 
@@ -194,6 +202,11 @@ struct CachedQwen35Kernels {
     k_norm_rope_store_f16: CudaFunction,
     gqa_attn_gated_f16kv: CudaFunction,
     argmax_batch: CudaFunction,
+    quantize_q8_1: CudaFunction,
+    gemv_iq3_xxs_q8_1: CudaFunction,
+    gemv_iq3_s_q8_1: CudaFunction,
+    gemv_q8_0_q8_1: CudaFunction,
+    gemv_q4_k_q8_1: CudaFunction,
 }
 
 impl CachedQwen35Kernels {
@@ -234,6 +247,11 @@ impl CachedQwen35Kernels {
             k_norm_rope_store_f16: get("dn_q35_k_norm_rope_store_f16")?,
             gqa_attn_gated_f16kv: get("dn_q35_gqa_attn_gated_f16kv_f32")?,
             argmax_batch: get("dn_q35_argmax_batch_f32")?,
+            quantize_q8_1: get("dn_q35_quantize_q8_1_f32")?,
+            gemv_iq3_xxs_q8_1: get("dn_q35_gemv_iq3_xxs_q8_1_f32")?,
+            gemv_iq3_s_q8_1: get("dn_q35_gemv_iq3_s_q8_1_f32")?,
+            gemv_q8_0_q8_1: get("dn_q35_gemv_q8_0_q8_1_f32")?,
+            gemv_q4_k_q8_1: get("dn_q35_gemv_q4_k_q8_1_f32")?,
         })
     }
 }
@@ -437,6 +455,9 @@ struct CudaQwen35Scratch {
     d_logits: CudaSlice<f32>,
     d_argmax_out: CudaSlice<u32>,
     d_ancestors: CudaSlice<i32>,
+    /// Split Q8_1 quantized activation scratch for __dp4a INT8 GEMV kernels.
+    d_act_q8: CudaSlice<i32>,
+    d_act_ds: CudaSlice<f32>,
 }
 
 impl CudaQwen35Scratch {
@@ -452,6 +473,7 @@ impl CudaQwen35Scratch {
         let conv_channels = cfg.ssm_conv_channels().max(1);
         let d_inner = cfg.ssm_inner_size.max(1);
         let num_v_heads = cfg.ssm_time_step_rank.max(1);
+        let max_k = h.max(q_dim).max(d_inner).max(cfg.intermediate_size).max(32);
 
         Ok(Self {
             d_hidden: device.alloc_zeros::<f32>(b * h)?,
@@ -476,6 +498,8 @@ impl CudaQwen35Scratch {
             d_logits: device.alloc_zeros::<f32>(b * vocab_size)?,
             d_argmax_out: device.alloc_zeros::<u32>(b)?,
             d_ancestors: device.alloc_zeros::<i32>(64)?,
+            d_act_q8: device.alloc_zeros::<i32>(b * (max_k.div_ceil(4)))?,
+            d_act_ds: device.alloc_zeros::<f32>(b * (max_k.div_ceil(32)) * 2)?,
         })
     }
 }
@@ -809,16 +833,111 @@ impl CudaQwen35Runner {
         Ok(())
     }
 
-    /// Dispatches 4-warp-per-block cooperative GEMV `y[N] = W[N, K] * x[K]` (`B = 1`).
-    fn launch_gemv(
+    #[inline]
+    fn supports_dp4a_q8_1(dtype: DType, k: usize) -> bool {
+        (k % 32 == 0)
+            && matches!(
+                dtype,
+                DType::IQ3XXS | DType::IQ3S | DType::Q8_0 | DType::Q4KM
+            )
+    }
+
+    fn launch_quantize_q8_1(
         &self,
         x_ptr: u64,
+        act_q8_ptr: u64,
+        act_ds_ptr: u64,
+        k: usize,
+        batch_size: usize,
+    ) -> KernelResult<()> {
+        debug_assert!(k % 32 == 0);
+        let total_blocks = (batch_size * (k / 32)) as i32;
+        if total_blocks <= 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.kernels.quantize_q8_1.clone().launch(
+                LaunchConfig {
+                    grid_dim: (total_blocks as u32, 1, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                (x_ptr, act_q8_ptr, act_ds_ptr, total_blocks),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Dispatches `__dp4a` INT8-activation GEMV for `IQ3_XXS`, `IQ3_S`, `Q8_0`, and `Q4_K`
+    /// using pre-quantized `(act_q8_ptr, act_ds_ptr)`, falling back seamlessly to FP32
+    /// `launch_gemv_batch` for all other GGML dtypes.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gemv_batch_q8(
+        &self,
+        x_ptr: u64,
+        act_q8_ptr: u64,
+        act_ds_ptr: u64,
         w: &DeviceTensorBinding,
         y_ptr: u64,
         k: usize,
         n: usize,
+        batch_size: usize,
     ) -> KernelResult<()> {
-        self.launch_gemv_batch(x_ptr, w, y_ptr, k, n, 1)
+        if !Self::supports_dp4a_q8_1(w.view.dtype, k) {
+            return self.launch_gemv_batch(x_ptr, w, y_ptr, k, n, batch_size);
+        }
+        debug_assert!((1..=MAX_VERIFY_BATCH).contains(&batch_size));
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32).div_ceil(4).max(1), 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let w_ptr = w.view.device_ptr;
+        let k_i = k as i32;
+        let n_i = n as i32;
+        let b_i = batch_size as i32;
+
+        unsafe {
+            match w.view.dtype {
+                DType::IQ3XXS => self.kernels.gemv_iq3_xxs_q8_1.clone().launch(
+                    cfg,
+                    (
+                        act_q8_ptr,
+                        act_ds_ptr,
+                        w_ptr,
+                        y_ptr,
+                        k_i,
+                        n_i,
+                        *self.iq_tables.iq3xxs_grid.device_ptr(),
+                        *self.iq_tables.ksigns_iq2xs.device_ptr(),
+                        b_i,
+                    ),
+                )?,
+                DType::IQ3S => self.kernels.gemv_iq3_s_q8_1.clone().launch(
+                    cfg,
+                    (
+                        act_q8_ptr,
+                        act_ds_ptr,
+                        w_ptr,
+                        y_ptr,
+                        k_i,
+                        n_i,
+                        *self.iq_tables.iq3s_grid.device_ptr(),
+                        b_i,
+                    ),
+                )?,
+                DType::Q8_0 => self.kernels.gemv_q8_0_q8_1.clone().launch(
+                    cfg,
+                    (act_q8_ptr, act_ds_ptr, w_ptr, y_ptr, k_i, n_i, b_i),
+                )?,
+                DType::Q4KM => self.kernels.gemv_q4_k_q8_1.clone().launch(
+                    cfg,
+                    (act_q8_ptr, act_ds_ptr, w_ptr, y_ptr, k_i, n_i, b_i),
+                )?,
+                _ => unreachable!("checked by supports_dp4a_q8_1"),
+            }
+        }
+        Ok(())
     }
 
     /// Dispatches 4-warp-per-block Batched GEMV `y[B, N] = W[N, K] * x[B, K]` (`1 <= B <= 8`),
@@ -1050,6 +1169,8 @@ impl CudaQwen35Runner {
         let ffn_out_ptr = *scratch.d_ffn_out.device_ptr_mut();
         let logits_ptr = *scratch.d_logits.device_ptr_mut();
         let ancestors_ptr = *scratch.d_ancestors.device_ptr();
+        let act_q8_ptr = *scratch.d_act_q8.device_ptr_mut();
+        let act_ds_ptr = *scratch.d_act_ds.device_ptr_mut();
 
         // 1. Token embedding lookup
         self.launch_embed(token_id, hidden_ptr)?;
@@ -1057,6 +1178,9 @@ impl CudaQwen35Runner {
         // 2. Hybrid transformer layers
         for layer in &self.weights.layers {
             self.launch_rmsnorm(hidden_ptr, &layer.attn_norm, norm_ptr, h)?;
+            if h % 32 == 0 {
+                self.launch_quantize_q8_1(norm_ptr, act_q8_ptr, act_ds_ptr, h, 1)?;
+            }
 
             match &layer.attn {
                 Qwen35LayerAttnBindings::GatedDeltaNet {
@@ -1075,10 +1199,10 @@ impl CudaQwen35Runner {
                     let ssm_state_p = ssm_state_ptrs[s_idx];
                     let conv_hist_p = conv_hist_ptrs[s_idx];
 
-                    self.launch_gemv(norm_ptr, attn_qkv, qkv_mixed_ptr, h, conv_channels)?;
-                    self.launch_gemv(norm_ptr, attn_gate, z_ptr, h, d_inner)?;
-                    self.launch_gemv(norm_ptr, ssm_alpha, alpha_ptr, h, num_v_heads)?;
-                    self.launch_gemv(norm_ptr, ssm_beta, beta_ptr, h, num_v_heads)?;
+                    self.launch_gemv_batch_q8(norm_ptr, act_q8_ptr, act_ds_ptr, attn_qkv, qkv_mixed_ptr, h, conv_channels, 1)?;
+                    self.launch_gemv_batch_q8(norm_ptr, act_q8_ptr, act_ds_ptr, attn_gate, z_ptr, h, d_inner, 1)?;
+                    self.launch_gemv_batch_q8(norm_ptr, act_q8_ptr, act_ds_ptr, ssm_alpha, alpha_ptr, h, num_v_heads, 1)?;
+                    self.launch_gemv_batch_q8(norm_ptr, act_q8_ptr, act_ds_ptr, ssm_beta, beta_ptr, h, num_v_heads, 1)?;
 
                     let conv_w_ptr = Self::require_f32_ptr(ssm_conv1d)?;
                     let ssm_a_ptr = Self::require_f32_ptr(ssm_a)?;
@@ -1167,7 +1291,10 @@ impl CudaQwen35Runner {
                     }
 
                     // Output projection
-                    self.launch_gemv(gated_out_ptr, ssm_out, proj_ptr, d_inner, h)?;
+                    if Self::supports_dp4a_q8_1(ssm_out.view.dtype, d_inner) {
+                        self.launch_quantize_q8_1(gated_out_ptr, act_q8_ptr, act_ds_ptr, d_inner, 1)?;
+                    }
+                    self.launch_gemv_batch_q8(gated_out_ptr, act_q8_ptr, act_ds_ptr, ssm_out, proj_ptr, d_inner, h, 1)?;
                 }
                 Qwen35LayerAttnBindings::FullAttention {
                     full_attn_idx,
@@ -1187,9 +1314,9 @@ impl CudaQwen35Runner {
                     let q_norm_ptr = Self::require_f32_ptr(attn_q_norm)?;
                     let k_norm_ptr = Self::require_f32_ptr(attn_k_norm)?;
 
-                    self.launch_gemv(norm_ptr, attn_q, qg_full_ptr, h, 2 * q_dim)?;
-                    self.launch_gemv(norm_ptr, attn_k, k_ptr, h, kv_dim)?;
-                    self.launch_gemv(norm_ptr, attn_v, v_ptr, h, kv_dim)?;
+                    self.launch_gemv_batch_q8(norm_ptr, act_q8_ptr, act_ds_ptr, attn_q, qg_full_ptr, h, 2 * q_dim, 1)?;
+                    self.launch_gemv_batch_q8(norm_ptr, act_q8_ptr, act_ds_ptr, attn_k, k_ptr, h, kv_dim, 1)?;
+                    self.launch_gemv_batch_q8(norm_ptr, act_q8_ptr, act_ds_ptr, attn_v, v_ptr, h, kv_dim, 1)?;
 
                     // Split Q + gate, per-head RMSNorm(Q), partial NeoX RoPE(Q)
                     unsafe {
@@ -1282,7 +1409,10 @@ impl CudaQwen35Runner {
                         )?;
                     }
 
-                    self.launch_gemv(attn_out_ptr, attn_output, proj_ptr, q_dim, h)?;
+                    if Self::supports_dp4a_q8_1(attn_output.view.dtype, q_dim) {
+                        self.launch_quantize_q8_1(attn_out_ptr, act_q8_ptr, act_ds_ptr, q_dim, 1)?;
+                    }
+                    self.launch_gemv_batch_q8(attn_out_ptr, act_q8_ptr, act_ds_ptr, attn_output, proj_ptr, q_dim, h, 1)?;
                 }
             }
 
@@ -1291,15 +1421,24 @@ impl CudaQwen35Runner {
 
             // Post-attention RMSNorm + SwiGLU FFN + residual
             self.launch_rmsnorm(hidden_ptr, &layer.post_attention_norm, norm_ptr, h)?;
-            self.launch_gemv(norm_ptr, &layer.ffn_gate, ffn_gate_ptr, h, cfg.intermediate_size)?;
-            self.launch_gemv(norm_ptr, &layer.ffn_up, ffn_up_ptr, h, cfg.intermediate_size)?;
+            if h % 32 == 0 {
+                self.launch_quantize_q8_1(norm_ptr, act_q8_ptr, act_ds_ptr, h, 1)?;
+            }
+            self.launch_gemv_batch_q8(norm_ptr, act_q8_ptr, act_ds_ptr, &layer.ffn_gate, ffn_gate_ptr, h, cfg.intermediate_size, 1)?;
+            self.launch_gemv_batch_q8(norm_ptr, act_q8_ptr, act_ds_ptr, &layer.ffn_up, ffn_up_ptr, h, cfg.intermediate_size, 1)?;
             self.launch_swiglu(ffn_gate_ptr, ffn_up_ptr, cfg.intermediate_size)?;
-            self.launch_gemv(
+            if Self::supports_dp4a_q8_1(layer.ffn_down.view.dtype, cfg.intermediate_size) {
+                self.launch_quantize_q8_1(ffn_gate_ptr, act_q8_ptr, act_ds_ptr, cfg.intermediate_size, 1)?;
+            }
+            self.launch_gemv_batch_q8(
                 ffn_gate_ptr,
+                act_q8_ptr,
+                act_ds_ptr,
                 &layer.ffn_down,
                 ffn_out_ptr,
                 cfg.intermediate_size,
                 h,
+                1,
             )?;
             self.launch_residual_add(hidden_ptr, ffn_out_ptr, h)?;
         }
@@ -1307,12 +1446,18 @@ impl CudaQwen35Runner {
         // 3. Final RMSNorm + LM head
         if compute_logits {
             self.launch_rmsnorm(hidden_ptr, &self.weights.output_norm, norm_ptr, h)?;
-            self.launch_gemv(
+            if Self::supports_dp4a_q8_1(self.weights.lm_head.view.dtype, h) {
+                self.launch_quantize_q8_1(norm_ptr, act_q8_ptr, act_ds_ptr, h, 1)?;
+            }
+            self.launch_gemv_batch_q8(
                 norm_ptr,
+                act_q8_ptr,
+                act_ds_ptr,
                 &self.weights.lm_head,
                 logits_ptr,
                 h,
                 self.weights.vocab_size,
+                1,
             )?;
         }
         Ok(())
@@ -1376,6 +1521,8 @@ impl CudaQwen35Runner {
         let ffn_out_base = *scratch.d_ffn_out.device_ptr_mut();
         let logits_base = *scratch.d_logits.device_ptr_mut();
         let ancestors_ptr = *scratch.d_ancestors.device_ptr_mut();
+        let act_q8_ptr = *scratch.d_act_q8.device_ptr_mut();
+        let act_ds_ptr = *scratch.d_act_ds.device_ptr_mut();
 
         let is_linear_chain = s_k <= 256
             && (in_place_ssm
@@ -1398,6 +1545,9 @@ impl CudaQwen35Runner {
                 let n_t = norm_base + (t * h) as u64 * f32_bytes;
                 self.launch_rmsnorm(h_t, &layer.attn_norm, n_t, h)?;
             }
+            if h % 32 == 0 {
+                self.launch_quantize_q8_1(norm_base, act_q8_ptr, act_ds_ptr, h, b)?;
+            }
 
             match &layer.attn {
                 Qwen35LayerAttnBindings::GatedDeltaNet {
@@ -1418,11 +1568,11 @@ impl CudaQwen35Runner {
                     let dt_bias_ptr = Self::require_f32_ptr(ssm_dt_bias)?;
                     let ssm_norm_ptr = Self::require_f32_ptr(ssm_norm)?;
 
-                    // Batched input projections (1x weight read for all B tokens)
-                    self.launch_gemv_batch(norm_base, attn_qkv, qkv_base, h, conv_channels, b)?;
-                    self.launch_gemv_batch(norm_base, attn_gate, z_base, h, d_inner, b)?;
-                    self.launch_gemv_batch(norm_base, ssm_alpha, alpha_base, h, num_v_heads, b)?;
-                    self.launch_gemv_batch(norm_base, ssm_beta, beta_base, h, num_v_heads, b)?;
+                    // Batched input projections (1x weight read + __dp4a for all B tokens)
+                    self.launch_gemv_batch_q8(norm_base, act_q8_ptr, act_ds_ptr, attn_qkv, qkv_base, h, conv_channels, b)?;
+                    self.launch_gemv_batch_q8(norm_base, act_q8_ptr, act_ds_ptr, attn_gate, z_base, h, d_inner, b)?;
+                    self.launch_gemv_batch_q8(norm_base, act_q8_ptr, act_ds_ptr, ssm_alpha, alpha_base, h, num_v_heads, b)?;
+                    self.launch_gemv_batch_q8(norm_base, act_q8_ptr, act_ds_ptr, ssm_beta, beta_base, h, num_v_heads, b)?;
 
                     // Sequential recurrent updates across t = 0..B
                     let conv_grid = (conv_channels.div_ceil(256) as u32).max(1);
@@ -1679,8 +1829,11 @@ impl CudaQwen35Runner {
                         }
                     }
 
-                    // Batched output projection (1x weight read)
-                    self.launch_gemv_batch(gated_out_base, ssm_out, proj_base, d_inner, h, b)?;
+                    // Batched output projection (1x weight read + __dp4a)
+                    if Self::supports_dp4a_q8_1(ssm_out.view.dtype, d_inner) {
+                        self.launch_quantize_q8_1(gated_out_base, act_q8_ptr, act_ds_ptr, d_inner, b)?;
+                    }
+                    self.launch_gemv_batch_q8(gated_out_base, act_q8_ptr, act_ds_ptr, ssm_out, proj_base, d_inner, h, b)?;
                 }
                 Qwen35LayerAttnBindings::FullAttention {
                     full_attn_idx,
@@ -1699,10 +1852,10 @@ impl CudaQwen35Runner {
                     let q_norm_ptr = Self::require_f32_ptr(attn_q_norm)?;
                     let k_norm_ptr = Self::require_f32_ptr(attn_k_norm)?;
 
-                    // Batched Q, K, V projections (1x weight read)
-                    self.launch_gemv_batch(norm_base, attn_q, qg_full_base, h, 2 * q_dim, b)?;
-                    self.launch_gemv_batch(norm_base, attn_k, k_base, h, kv_dim, b)?;
-                    self.launch_gemv_batch(norm_base, attn_v, v_base, h, kv_dim, b)?;
+                    // Batched Q, K, V projections (1x weight read + __dp4a)
+                    self.launch_gemv_batch_q8(norm_base, act_q8_ptr, act_ds_ptr, attn_q, qg_full_base, h, 2 * q_dim, b)?;
+                    self.launch_gemv_batch_q8(norm_base, act_q8_ptr, act_ds_ptr, attn_k, k_base, h, kv_dim, b)?;
+                    self.launch_gemv_batch_q8(norm_base, act_q8_ptr, act_ds_ptr, attn_v, v_base, h, kv_dim, b)?;
 
                     for (t, item) in items.iter().enumerate() {
                         let qg_t = qg_full_base + (t * 2 * q_dim) as u64 * f32_bytes;
@@ -1805,8 +1958,11 @@ impl CudaQwen35Runner {
                         }
                     }
 
-                    // Batched output projection (1x weight read)
-                    self.launch_gemv_batch(attn_out_base, attn_output, proj_base, q_dim, h, b)?;
+                    // Batched output projection (1x weight read + __dp4a)
+                    if Self::supports_dp4a_q8_1(attn_output.view.dtype, q_dim) {
+                        self.launch_quantize_q8_1(attn_out_base, act_q8_ptr, act_ds_ptr, q_dim, b)?;
+                    }
+                    self.launch_gemv_batch_q8(attn_out_base, act_q8_ptr, act_ds_ptr, attn_output, proj_base, q_dim, h, b)?;
                 }
             }
 
@@ -1819,10 +1975,16 @@ impl CudaQwen35Runner {
                 let n_t = norm_base + (t * h) as u64 * f32_bytes;
                 self.launch_rmsnorm(h_t, &layer.post_attention_norm, n_t, h)?;
             }
-            self.launch_gemv_batch(norm_base, &layer.ffn_gate, ffn_gate_base, h, inter, b)?;
-            self.launch_gemv_batch(norm_base, &layer.ffn_up, ffn_up_base, h, inter, b)?;
+            if h % 32 == 0 {
+                self.launch_quantize_q8_1(norm_base, act_q8_ptr, act_ds_ptr, h, b)?;
+            }
+            self.launch_gemv_batch_q8(norm_base, act_q8_ptr, act_ds_ptr, &layer.ffn_gate, ffn_gate_base, h, inter, b)?;
+            self.launch_gemv_batch_q8(norm_base, act_q8_ptr, act_ds_ptr, &layer.ffn_up, ffn_up_base, h, inter, b)?;
             self.launch_swiglu(ffn_gate_base, ffn_up_base, b * inter)?;
-            self.launch_gemv_batch(ffn_gate_base, &layer.ffn_down, ffn_out_base, inter, h, b)?;
+            if Self::supports_dp4a_q8_1(layer.ffn_down.view.dtype, inter) {
+                self.launch_quantize_q8_1(ffn_gate_base, act_q8_ptr, act_ds_ptr, inter, b)?;
+            }
+            self.launch_gemv_batch_q8(ffn_gate_base, act_q8_ptr, act_ds_ptr, &layer.ffn_down, ffn_out_base, inter, h, b)?;
             self.launch_residual_add(hidden_base, ffn_out_base, b * h)?;
         }
 
@@ -1832,8 +1994,13 @@ impl CudaQwen35Runner {
             BatchLogitsMode::LastOnly => {
                 let last_h = hidden_base + ((b - 1) * h) as u64 * f32_bytes;
                 self.launch_rmsnorm(last_h, &self.weights.output_norm, norm_base, h)?;
-                self.launch_gemv_batch(
+                if Self::supports_dp4a_q8_1(self.weights.lm_head.view.dtype, h) {
+                    self.launch_quantize_q8_1(norm_base, act_q8_ptr, act_ds_ptr, h, 1)?;
+                }
+                self.launch_gemv_batch_q8(
                     norm_base,
+                    act_q8_ptr,
+                    act_ds_ptr,
                     &self.weights.lm_head,
                     logits_base,
                     h,
@@ -1847,8 +2014,13 @@ impl CudaQwen35Runner {
                     let n_t = norm_base + (t * h) as u64 * f32_bytes;
                     self.launch_rmsnorm(h_t, &self.weights.output_norm, n_t, h)?;
                 }
-                self.launch_gemv_batch(
+                if Self::supports_dp4a_q8_1(self.weights.lm_head.view.dtype, h) {
+                    self.launch_quantize_q8_1(norm_base, act_q8_ptr, act_ds_ptr, h, b)?;
+                }
+                self.launch_gemv_batch_q8(
                     norm_base,
+                    act_q8_ptr,
+                    act_ds_ptr,
                     &self.weights.lm_head,
                     logits_base,
                     h,

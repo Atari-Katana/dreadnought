@@ -3,6 +3,20 @@
 
 __device__ __constant__ unsigned char DN_Q35_KMASK[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 
+// Branchless, zero-memory-lookup SWAR 4-byte sign negation for non-zero bytes in [1..127]
+// (eliminates __constant__ cache warp serialization on random per-lane sign nibbles).
+__device__ __forceinline__ int dn_q35_neg4_nonzero(unsigned int g, unsigned int sb4) {
+    const unsigned int add_m = (sb4 * 0x00204081u) & 0x01010101u;
+    const unsigned int xor_m = add_m * 0xFFu;
+    return (int)((g ^ xor_m) + add_m);
+}
+
+__device__ __forceinline__ int dn_q35_dp4a(int a, int b, int c) {
+    int out;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
+    return out;
+}
+
 __device__ __forceinline__ float dn_q35_f16_to_f32(unsigned short h) {
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));

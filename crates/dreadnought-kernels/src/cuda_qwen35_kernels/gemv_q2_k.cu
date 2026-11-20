@@ -3,7 +3,8 @@
 // Assumes helper device functions from common_math.cu are prepended in the
 // same NVRTC translation unit.
 
-// Batched matrix-vector multiply: y[t, row] = dot(dequant(w[row, :]), x[t, :]), B <= 8, zero .local spills.
+// Batched matrix-vector multiply: y[t, row] = dot(dequant(w[row, :]), x[t, :]),
+// B <= 8, zero .local spills.
 extern "C" __global__ void
 dn_q35_gemv_q2_k_f32(const float *__restrict__ x,
                      const unsigned char *__restrict__ w, float *__restrict__ y,
@@ -26,7 +27,8 @@ dn_q35_gemv_q2_k_f32(const float *__restrict__ x,
   DN_BATCH_ACC_INIT
   for (int b = 0; b < num_blocks; ++b) {
     const unsigned char *blk = row_w + (size_t)b * 84;
-    const unsigned long long x_off = (unsigned long long)b * 256ULL + (unsigned long long)(lane * 8);
+    const unsigned long long x_off =
+        (unsigned long long)b * 256ULL + (unsigned long long)(lane * 8);
     const float d = dn_q35_f16_to_f32(dn_q35_read_u16_le(blk + 80));
     const float dmin = dn_q35_f16_to_f32(dn_q35_read_u16_le(blk + 82));
     const unsigned char sc = blk[is];
