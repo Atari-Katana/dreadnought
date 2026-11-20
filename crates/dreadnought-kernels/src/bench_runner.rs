@@ -77,6 +77,7 @@ impl LiveKernelBenchRunner {
 
     /// Executes exact Split-K + `block_n`-tiled online-softmax Paged/Tree Attention on host/reference
     /// memory, merging `cand.split_k` partial `(m_s, l_s, o_s)` FlashAttention states via log-sum-exp.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_tiled_attention_once(
         &self,
         cand: &KernelTileConfig,
@@ -177,6 +178,7 @@ impl LiveKernelBenchRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_tiled_q8_gemm_once(
         &self,
         cand: &KernelTileConfig,
@@ -229,6 +231,7 @@ impl LiveKernelBenchRunner {
     }
 
     #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
     fn try_benchmark_cuda_attention(
         &self,
         dev: &std::sync::Arc<cudarc::driver::CudaDevice>,

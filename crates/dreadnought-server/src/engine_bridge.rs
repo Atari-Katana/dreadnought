@@ -200,7 +200,7 @@ impl<
                         sampled.push(SampledToken::single(seq.seq_id, chosen));
 
                         let trace_id = self.trace_seq.fetch_add(1, Ordering::Relaxed);
-                        if trace_id % 4 == 0 {
+                        if trace_id.is_multiple_of(4) {
                             let mut anchors = SmallVec::new();
                             anchors.push((chosen, 0.0f32));
                             self.trace_ring.record(WorkloadTrace {
@@ -262,7 +262,7 @@ impl<
                 sampled.push(SampledToken::single(seq.seq_id, chosen));
 
                 let trace_id = self.trace_seq.fetch_add(1, Ordering::Relaxed);
-                if trace_id % 4 == 0 {
+                if trace_id.is_multiple_of(4) {
                     let start = seq.token_offset as usize;
                     let end = start + (seq.num_tokens as usize);
                     let mut anchors = SmallVec::new();

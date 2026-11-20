@@ -43,7 +43,7 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 
 /// Dequantizes `Q2_K` (84 bytes / 256 elems: scales[16], qs[64], d: f16, dmin: f16).
 pub fn dequantize_q2_k_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
-    if dst.len() % QK_K != 0 || src.len() != (dst.len() / QK_K) * 84 {
+    if !dst.len().is_multiple_of(QK_K) || src.len() != (dst.len() / QK_K) * 84 {
         return Err(KernelError::InvalidDimension("Q2_K buffer length mismatch"));
     }
     for (blk, out_blk) in src.chunks_exact(84).zip(dst.chunks_exact_mut(QK_K)) {
@@ -62,8 +62,8 @@ pub fn dequantize_q2_k_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
                 is += 1;
                 let dl = d * (sc & 0x0F) as f32;
                 let ml = min * (sc >> 4) as f32;
-                for l in 0..16 {
-                    out_blk[out_idx] = dl * ((q[l] >> shift) & 3) as f32 - ml;
+                for &qv in &q[..16] {
+                    out_blk[out_idx] = dl * ((qv >> shift) & 3) as f32 - ml;
                     out_idx += 1;
                 }
 
@@ -71,8 +71,8 @@ pub fn dequantize_q2_k_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
                 is += 1;
                 let dl = d * (sc & 0x0F) as f32;
                 let ml = min * (sc >> 4) as f32;
-                for l in 0..16 {
-                    out_blk[out_idx] = dl * ((q[l + 16] >> shift) & 3) as f32 - ml;
+                for &qv in &q[16..32] {
+                    out_blk[out_idx] = dl * ((qv >> shift) & 3) as f32 - ml;
                     out_idx += 1;
                 }
 
@@ -85,7 +85,7 @@ pub fn dequantize_q2_k_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
 
 /// Dequantizes `Q3_K` (110 bytes / 256 elems: hmask[32], qs[64], scales[12], d: f16).
 pub fn dequantize_q3_k_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
-    if dst.len() % QK_K != 0 || src.len() != (dst.len() / QK_K) * 110 {
+    if !dst.len().is_multiple_of(QK_K) || src.len() != (dst.len() / QK_K) * 110 {
         return Err(KernelError::InvalidDimension("Q3_K buffer length mismatch"));
     }
     const KMASK1: u32 = 0x0303_0303;
@@ -101,7 +101,7 @@ pub fn dequantize_q3_k_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
         let a1 = read_u32_le(&raw_scales[4..8]);
         let tmp = read_u32_le(&raw_scales[8..12]);
         let aux = [
-            (a0 & KMASK2) | (((tmp >> 0) & KMASK1) << 4),
+            (a0 & KMASK2) | ((tmp & KMASK1) << 4),
             (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4),
             ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4),
             ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4),
@@ -148,7 +148,7 @@ pub fn dequantize_q3_k_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
 
 /// Dequantizes `Q5_K` (176 bytes / 256 elems: d: f16, dmin: f16, scales[12], qh[32], qs[128]).
 pub fn dequantize_q5_k_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
-    if dst.len() % QK_K != 0 || src.len() != (dst.len() / QK_K) * 176 {
+    if !dst.len().is_multiple_of(QK_K) || src.len() != (dst.len() / QK_K) * 176 {
         return Err(KernelError::InvalidDimension("Q5_K buffer length mismatch"));
     }
     for (blk, out_blk) in src.chunks_exact(176).zip(dst.chunks_exact_mut(QK_K)) {
@@ -190,7 +190,7 @@ pub fn dequantize_q5_k_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
 
 /// Dequantizes `IQ2_XXS` (66 bytes / 256 elems: d: f16, qs: [u16; 32]).
 pub fn dequantize_iq2_xxs_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
-    if dst.len() % QK_K != 0 || src.len() != (dst.len() / QK_K) * 66 {
+    if !dst.len().is_multiple_of(QK_K) || src.len() != (dst.len() / QK_K) * 66 {
         return Err(KernelError::InvalidDimension(
             "IQ2_XXS buffer length mismatch",
         ));
@@ -224,7 +224,7 @@ pub fn dequantize_iq2_xxs_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()
 
 /// Dequantizes `IQ2_XS` (74 bytes / 256 elems: d: f16, qs: [u16; 32], scales[8]).
 pub fn dequantize_iq2_xs_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
-    if dst.len() % QK_K != 0 || src.len() != (dst.len() / QK_K) * 74 {
+    if !dst.len().is_multiple_of(QK_K) || src.len() != (dst.len() / QK_K) * 74 {
         return Err(KernelError::InvalidDimension(
             "IQ2_XS buffer length mismatch",
         ));
@@ -234,10 +234,10 @@ pub fn dequantize_iq2_xs_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()>
         let qs_bytes = &blk[2..66];
         let scales = &blk[66..74];
         let mut out_idx = 0usize;
-        for ib32 in 0..8 {
+        for (ib32, &sc_byte) in scales.iter().enumerate() {
             let db = [
-                d * (0.5 + (scales[ib32] & 0x0F) as f32) * 0.25,
-                d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25,
+                d * (0.5 + (sc_byte & 0x0F) as f32) * 0.25,
+                d * (0.5 + (sc_byte >> 4) as f32) * 0.25,
             ];
             for l in 0..4 {
                 let off = (4 * ib32 + l) * 2;
@@ -262,7 +262,7 @@ pub fn dequantize_iq2_xs_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()>
 
 /// Dequantizes `IQ2_S` (82 bytes / 256 elems: d: f16, qs[64], qh[8], scales[8]).
 pub fn dequantize_iq2_s_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
-    if dst.len() % QK_K != 0 || src.len() != (dst.len() / QK_K) * 82 {
+    if !dst.len().is_multiple_of(QK_K) || src.len() != (dst.len() / QK_K) * 82 {
         return Err(KernelError::InvalidDimension(
             "IQ2_S buffer length mismatch",
         ));
@@ -273,10 +273,10 @@ pub fn dequantize_iq2_s_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> 
         let qh = &blk[66..74];
         let scales = &blk[74..82];
         let mut out_idx = 0usize;
-        for ib32 in 0..8 {
+        for (ib32, &sc_byte) in scales.iter().enumerate() {
             let db = [
-                d * (0.5 + (scales[ib32] & 0x0F) as f32) * 0.25,
-                d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25,
+                d * (0.5 + (sc_byte & 0x0F) as f32) * 0.25,
+                d * (0.5 + (sc_byte >> 4) as f32) * 0.25,
             ];
             let qs = &qs_all[ib32 * 4..(ib32 + 1) * 4];
             let signs = &qs_all[32 + ib32 * 4..32 + (ib32 + 1) * 4];
@@ -301,7 +301,7 @@ pub fn dequantize_iq2_s_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> 
 
 /// Dequantizes `IQ3_XXS` (98 bytes / 256 elems: d: f16, qs[96] = 64B grid indices + 32B scales/signs).
 pub fn dequantize_iq3_xxs_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
-    if dst.len() % QK_K != 0 || src.len() != (dst.len() / QK_K) * 98 {
+    if !dst.len().is_multiple_of(QK_K) || src.len() != (dst.len() / QK_K) * 98 {
         return Err(KernelError::InvalidDimension(
             "IQ3_XXS buffer length mismatch",
         ));
@@ -342,7 +342,7 @@ pub fn dequantize_iq3_xxs_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()
 
 /// Dequantizes `IQ3_S` (110 bytes / 256 elems: d: f16, qs[64], qh[8], signs[32], scales[4]).
 pub fn dequantize_iq3_s_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
-    if dst.len() % QK_K != 0 || src.len() != (dst.len() / QK_K) * 110 {
+    if !dst.len().is_multiple_of(QK_K) || src.len() != (dst.len() / QK_K) * 110 {
         return Err(KernelError::InvalidDimension(
             "IQ3_S buffer length mismatch",
         ));
@@ -414,7 +414,7 @@ pub fn dequantize_iq3_s_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> 
 
 /// Dequantizes `IQ1_S` (50 bytes / 256 elems: d: f16, qs[32], qh: [u16; 8]).
 pub fn dequantize_iq1_s_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
-    if dst.len() % QK_K != 0 || src.len() != (dst.len() / QK_K) * 50 {
+    if !dst.len().is_multiple_of(QK_K) || src.len() != (dst.len() / QK_K) * 50 {
         return Err(KernelError::InvalidDimension(
             "IQ1_S buffer length mismatch",
         ));
@@ -433,11 +433,11 @@ pub fn dequantize_iq1_s_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> 
                 IQ1S_DELTA
             };
             let qs = &qs_all[ib * 4..(ib + 1) * 4];
-            for l in 0..4 {
-                let idx = (qs[l] as usize) | ((((qh >> (3 * l)) & 7) as usize) << 8);
+            for (l, &q_byte) in qs.iter().enumerate() {
+                let idx = (q_byte as usize) | ((((qh >> (3 * l)) & 7) as usize) << 8);
                 let grid = IQ1S_GRID[idx].to_le_bytes();
-                for j in 0..8 {
-                    out_blk[out_idx] = dl * ((grid[j] as i8) as f32 + delta);
+                for &g in &grid {
+                    out_blk[out_idx] = dl * ((g as i8) as f32 + delta);
                     out_idx += 1;
                 }
             }
@@ -448,7 +448,7 @@ pub fn dequantize_iq1_s_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> 
 
 /// Dequantizes `IQ1_M` (56 bytes / 256 elems: qs[32], qh[16], scales[8]).
 pub fn dequantize_iq1_m_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
-    if dst.len() % QK_K != 0 || src.len() != (dst.len() / QK_K) * 56 {
+    if !dst.len().is_multiple_of(QK_K) || src.len() != (dst.len() / QK_K) * 56 {
         return Err(KernelError::InvalidDimension(
             "IQ1_M buffer length mismatch",
         ));
@@ -506,15 +506,15 @@ pub fn dequantize_iq1_m_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> 
             ];
             for l in 0..2 {
                 let grid = IQ1S_GRID[idx[l]].to_le_bytes();
-                for j in 0..8 {
-                    out_blk[out_idx] = dl1 * ((grid[j] as i8) as f32 + delta[l]);
+                for &g in &grid {
+                    out_blk[out_idx] = dl1 * ((g as i8) as f32 + delta[l]);
                     out_idx += 1;
                 }
             }
             for l in 2..4 {
                 let grid = IQ1S_GRID[idx[l]].to_le_bytes();
-                for j in 0..8 {
-                    out_blk[out_idx] = dl2 * ((grid[j] as i8) as f32 + delta[l]);
+                for &g in &grid {
+                    out_blk[out_idx] = dl2 * ((g as i8) as f32 + delta[l]);
                     out_idx += 1;
                 }
             }
@@ -525,7 +525,7 @@ pub fn dequantize_iq1_m_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> 
 
 /// Dequantizes `IQ4_XS` (136 bytes / 256 elems: d: f16, scales_h: u16, scales_l[4], qs[128]).
 pub fn dequantize_iq4_xs_to_f32(src: &[u8], dst: &mut [f32]) -> KernelResult<()> {
-    if dst.len() % QK_K != 0 || src.len() != (dst.len() / QK_K) * 136 {
+    if !dst.len().is_multiple_of(QK_K) || src.len() != (dst.len() / QK_K) * 136 {
         return Err(KernelError::InvalidDimension(
             "IQ4_XS buffer length mismatch",
         ));

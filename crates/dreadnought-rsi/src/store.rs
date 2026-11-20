@@ -9,9 +9,9 @@ pub enum RsiStoreError {
     #[error("redb database error: {0}")]
     Database(#[from] redb::DatabaseError),
     #[error("redb general error: {0}")]
-    Redb(#[from] redb::Error),
+    Redb(Box<redb::Error>),
     #[error("redb transaction error: {0}")]
-    Transaction(#[from] redb::TransactionError),
+    Transaction(Box<redb::TransactionError>),
     #[error("redb table error: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage error: {0}")]
@@ -20,6 +20,18 @@ pub enum RsiStoreError {
     Commit(#[from] redb::CommitError),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl From<redb::Error> for RsiStoreError {
+    fn from(err: redb::Error) -> Self {
+        Self::Redb(Box::new(err))
+    }
+}
+
+impl From<redb::TransactionError> for RsiStoreError {
+    fn from(err: redb::TransactionError) -> Self {
+        Self::Transaction(Box::new(err))
+    }
 }
 
 pub struct LineageStore {

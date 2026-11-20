@@ -106,7 +106,7 @@ impl NelderMeadMutator {
         while st.quarantine_hashes.contains(&hash_policy(&pol)) && attempts < 12 {
             st.perturbation_step = st.perturbation_step.wrapping_add(1);
             let axis = (st.perturbation_step as usize) % DIM;
-            let sign = if st.perturbation_step % 2 == 0 {
+            let sign = if st.perturbation_step.is_multiple_of(2) {
                 1.0
             } else {
                 -1.0
@@ -189,8 +189,8 @@ impl NelderMeadMutator {
                 } else {
                     let best = st.vertices[0].coords;
                     for v in st.vertices.iter_mut().skip(1) {
-                        for d in 0..DIM {
-                            v.coords[d] = best[d] + 0.5 * (v.coords[d] - best[d]);
+                        for (vc, &bc) in v.coords.iter_mut().zip(&best) {
+                            *vc = bc + 0.5 * (*vc - bc);
                         }
                         clamp_coords(&mut v.coords);
                         v.tps *= 0.98;
@@ -215,8 +215,8 @@ fn centroid_without_worst(vertices: &[Vertex]) -> [f64; DIM] {
     let mut c = [0.0; DIM];
     let count = (vertices.len() - 1) as f64;
     for v in &vertices[..vertices.len() - 1] {
-        for d in 0..DIM {
-            c[d] += v.coords[d] / count;
+        for (cd, &vd) in c.iter_mut().zip(&v.coords) {
+            *cd += vd / count;
         }
     }
     c

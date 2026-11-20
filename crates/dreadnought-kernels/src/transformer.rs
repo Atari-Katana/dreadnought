@@ -25,12 +25,12 @@ impl TransformerArchConfig {
                 "hidden_size must equal num_q_heads * head_dim",
             ));
         }
-        if self.num_kv_heads == 0 || self.num_q_heads % self.num_kv_heads != 0 {
+        if self.num_kv_heads == 0 || !self.num_q_heads.is_multiple_of(self.num_kv_heads) {
             return Err(KernelError::InvalidDimension(
                 "num_q_heads must be divisible by num_kv_heads",
             ));
         }
-        if self.head_dim % 2 != 0 {
+        if !self.head_dim.is_multiple_of(2) {
             return Err(KernelError::InvalidDimension(
                 "head_dim must be even for RoPE",
             ));
@@ -334,9 +334,9 @@ pub fn rope_in_place_f32(
         inv_freq_heap = vec![0.0f32; half];
         &mut inv_freq_heap[..half]
     };
-    for i in 0..half {
+    for (i, slot) in inv_freq.iter_mut().enumerate() {
         let exponent = (2.0f32 * (i as f32)) / (head_dim as f32);
-        inv_freq[i] = rope_theta.powf(-exponent);
+        *slot = rope_theta.powf(-exponent);
     }
 
     let mut sin_stack = [0.0f32; 128];

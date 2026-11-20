@@ -835,7 +835,7 @@ impl CudaQwen35Runner {
 
     #[inline]
     fn supports_dp4a_q8_1(dtype: DType, k: usize) -> bool {
-        (k % 32 == 0)
+        k.is_multiple_of(32)
             && matches!(
                 dtype,
                 DType::IQ3XXS | DType::IQ3S | DType::Q8_0 | DType::Q4KM
@@ -850,7 +850,7 @@ impl CudaQwen35Runner {
         k: usize,
         batch_size: usize,
     ) -> KernelResult<()> {
-        debug_assert!(k % 32 == 0);
+        debug_assert!(k.is_multiple_of(32));
         let total_blocks = (batch_size * (k / 32)) as i32;
         if total_blocks <= 0 {
             return Ok(());
@@ -1178,7 +1178,7 @@ impl CudaQwen35Runner {
         // 2. Hybrid transformer layers
         for layer in &self.weights.layers {
             self.launch_rmsnorm(hidden_ptr, &layer.attn_norm, norm_ptr, h)?;
-            if h % 32 == 0 {
+            if h.is_multiple_of(32) {
                 self.launch_quantize_q8_1(norm_ptr, act_q8_ptr, act_ds_ptr, h, 1)?;
             }
 
@@ -1421,7 +1421,7 @@ impl CudaQwen35Runner {
 
             // Post-attention RMSNorm + SwiGLU FFN + residual
             self.launch_rmsnorm(hidden_ptr, &layer.post_attention_norm, norm_ptr, h)?;
-            if h % 32 == 0 {
+            if h.is_multiple_of(32) {
                 self.launch_quantize_q8_1(norm_ptr, act_q8_ptr, act_ds_ptr, h, 1)?;
             }
             self.launch_gemv_batch_q8(norm_ptr, act_q8_ptr, act_ds_ptr, &layer.ffn_gate, ffn_gate_ptr, h, cfg.intermediate_size, 1)?;
@@ -1545,7 +1545,7 @@ impl CudaQwen35Runner {
                 let n_t = norm_base + (t * h) as u64 * f32_bytes;
                 self.launch_rmsnorm(h_t, &layer.attn_norm, n_t, h)?;
             }
-            if h % 32 == 0 {
+            if h.is_multiple_of(32) {
                 self.launch_quantize_q8_1(norm_base, act_q8_ptr, act_ds_ptr, h, b)?;
             }
 
@@ -1975,7 +1975,7 @@ impl CudaQwen35Runner {
                 let n_t = norm_base + (t * h) as u64 * f32_bytes;
                 self.launch_rmsnorm(h_t, &layer.post_attention_norm, n_t, h)?;
             }
-            if h % 32 == 0 {
+            if h.is_multiple_of(32) {
                 self.launch_quantize_q8_1(norm_base, act_q8_ptr, act_ds_ptr, h, b)?;
             }
             self.launch_gemv_batch_q8(norm_base, act_q8_ptr, act_ds_ptr, &layer.ffn_gate, ffn_gate_base, h, inter, b)?;

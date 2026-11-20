@@ -110,12 +110,14 @@ mod tests {
 
     #[test]
     fn test_secondary_branch_rescue_emits_four_tokens_in_one_target_pass() {
-        let mut policy = EnginePolicy::default();
-        policy.spec = SpeculativeConfig {
-            enabled: true,
-            tree_depth: 3,
-            branch_width: 2,
-            draft_confidence_floor: 0.15,
+        let policy = EnginePolicy {
+            spec: SpeculativeConfig {
+                enabled: true,
+                tree_depth: 3,
+                branch_width: 2,
+                draft_confidence_floor: 0.15,
+            },
+            ..Default::default()
         };
         let state = Arc::new(EngineState::new(policy));
         let drafter = Arc::new(BranchingMockDrafter);
@@ -160,7 +162,7 @@ mod tests {
         ];
         let trials = 25_000usize;
         let mut counts = [0usize; 4];
-        let mut rng = DeterministicRng::new(2026_11_18);
+        let mut rng = DeterministicRng::new(20_261_118);
         for _ in 0..trials {
             let out = verify_draft_tree(&tree, &all_target_logits, 1.0, None, &mut rng);
             let first_emitted = out.emitted_tokens[0] as usize;

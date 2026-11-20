@@ -238,7 +238,7 @@ mod tests {
         let w1: [f32; 8] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
         let mut header_json = br#"{"blk.0.attn_norm":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},"blk.0.wq":{"dtype":"F32","shape":[2,4],"data_offsets":[16,48]}}"#.to_vec();
         // Pad JSON header with trailing spaces so data_base = 8 + header_len is 4-byte aligned for f32 POD cast
-        while header_json.len() % 4 != 0 {
+        while !header_json.len().is_multiple_of(4) {
             header_json.push(b' ');
         }
         {
@@ -349,8 +349,8 @@ mod tests {
     #[test]
     fn test_q6_k_exact_bit_unpacking_and_fused_dot_parity() {
         let mut raw_q6k = vec![0u8; 210];
-        for i in 0..128 {
-            raw_q6k[i] = ((i * 29 + 11) & 0xFF) as u8;
+        for (i, byte) in raw_q6k.iter_mut().enumerate().take(128) {
+            *byte = ((i * 29 + 11) & 0xFF) as u8;
         }
         for i in 0..64 {
             raw_q6k[128 + i] = ((i * 53 + 7) & 0xFF) as u8;
@@ -518,7 +518,7 @@ mod tests {
                 }
                 out
             };
-            let ones32: Vec<u8> = bytemuck::cast_slice(&vec![1.0f32; 32]).to_vec();
+            let ones32: Vec<u8> = bytemuck::cast_slice(&[1.0f32; 32]).to_vec();
             let mut tensors: Vec<(String, Vec<usize>, u32, Vec<u8>)> = vec![
                 ("token_embd.weight".into(), vec![64, 32], 8, make_q8(64, 32, 10)),
                 ("output_norm.weight".into(), vec![32], 0, ones32.clone()),
@@ -670,12 +670,14 @@ mod tests {
             oracle_tokens.push(next_tok);
         }
 
-        let mut policy = EnginePolicy::default();
-        policy.spec = SpeculativeConfig {
-            enabled: true,
-            tree_depth: 3,
-            branch_width: 2,
-            draft_confidence_floor: 0.05,
+        let policy = EnginePolicy {
+            spec: SpeculativeConfig {
+                enabled: true,
+                tree_depth: 3,
+                branch_width: 2,
+                draft_confidence_floor: 0.05,
+            },
+            ..Default::default()
         };
         let state = Arc::new(EngineState::new(policy));
         let spec_first_logits = target_runner.prefill_sequence(42, &prompt, 0).unwrap();
@@ -733,7 +735,7 @@ mod tests {
                 }
                 out
             };
-            let ones32: Vec<u8> = bytemuck::cast_slice(&vec![1.0f32; 32]).to_vec();
+            let ones32: Vec<u8> = bytemuck::cast_slice(&[1.0f32; 32]).to_vec();
             let mut tensors: Vec<(String, Vec<usize>, u32, Vec<u8>)> = vec![
                 ("token_embd.weight".into(), vec![64, 32], 8, make_q8(64, 32, seed_base + 1)),
                 ("output_norm.weight".into(), vec![32], 0, ones32.clone()),
@@ -936,7 +938,7 @@ mod tests {
                 }
                 out
             };
-            let ones32: Vec<u8> = bytemuck::cast_slice(&vec![1.0f32; 32]).to_vec();
+            let ones32: Vec<u8> = bytemuck::cast_slice(&[1.0f32; 32]).to_vec();
             let mut tensors: Vec<(String, Vec<usize>, u32, Vec<u8>)> = vec![
                 ("token_embd.weight".into(), vec![64, 32], 8, make_q8(64, 32, 3)),
                 ("output_norm.weight".into(), vec![32], 0, ones32.clone()),
@@ -1064,12 +1066,14 @@ mod tests {
         let ring = Arc::new(TraceRingBuffer::new(8));
         ring.record(golden_trace.clone());
 
-        let mut seed_policy = EnginePolicy::default();
-        seed_policy.spec = SpeculativeConfig {
-            enabled: true,
-            tree_depth: 1,
-            branch_width: 1,
-            draft_confidence_floor: 0.1,
+        let seed_policy = EnginePolicy {
+            spec: SpeculativeConfig {
+                enabled: true,
+                tree_depth: 1,
+                branch_width: 1,
+                draft_confidence_floor: 0.1,
+            },
+            ..Default::default()
         };
         let state = EngineState::new(seed_policy.clone());
         let rsi = RsiPipeline::new(&seed_policy, ring, replay_runner.clone(), None, 1);

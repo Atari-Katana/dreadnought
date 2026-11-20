@@ -26,6 +26,8 @@ pub struct WeightArena {
     backing: ArenaBacking,
 }
 
+type PackingPlanEntry = (String, usize, usize, DType, Shape);
+
 impl WeightArena {
     pub fn upload_from_mmap(mapped: &MappedWeights) -> KernelResult<Self> {
         let (plan, total_bytes) = Self::build_packing_plan(mapped);
@@ -99,9 +101,7 @@ impl WeightArena {
         }
     }
 
-    fn build_packing_plan(
-        mapped: &MappedWeights,
-    ) -> (Vec<(String, usize, usize, DType, Shape)>, usize) {
+    fn build_packing_plan(mapped: &MappedWeights) -> (Vec<PackingPlanEntry>, usize) {
         let mut sorted: Vec<_> = mapped.descriptors().collect();
         sorted.sort_by_key(|d| d.mmap_offset);
         let mut cursor = 0usize;
@@ -137,7 +137,7 @@ impl WeightArena {
 
 /// Dequantizes GGUF `Q8_0` blocks (`34 bytes` = `f16` scale + `32 x i8`) into `out: &mut [f32]`.
 pub fn dequantize_q8_0_to_f32(raw_blocks: &[u8], out: &mut [f32]) -> KernelResult<()> {
-    if raw_blocks.len() % 34 != 0 || out.len() != (raw_blocks.len() / 34) * 32 {
+    if !raw_blocks.len().is_multiple_of(34) || out.len() != (raw_blocks.len() / 34) * 32 {
         return Err(KernelError::InvalidDimension(
             "Q8_0 buffer must be 34-byte blocks matching 32 output elements per block",
         ));
@@ -154,7 +154,7 @@ pub fn dequantize_q8_0_to_f32(raw_blocks: &[u8], out: &mut [f32]) -> KernelResul
 /// Dequantizes GGUF `Q4_K` super-blocks (`144 bytes` per `256` elements) into `out: &mut [f32]`.
 /// Matches `dequantize_row_q4_K` in `ggml-quants.c` bit-for-bit.
 pub fn dequantize_q4_k_to_f32(raw_blocks: &[u8], out: &mut [f32]) -> KernelResult<()> {
-    if raw_blocks.len() % 144 != 0 || out.len() != (raw_blocks.len() / 144) * 256 {
+    if !raw_blocks.len().is_multiple_of(144) || out.len() != (raw_blocks.len() / 144) * 256 {
         return Err(KernelError::InvalidDimension(
             "Q4_K buffer must be 144-byte super-blocks matching 256 output elements per block",
         ));
@@ -192,7 +192,7 @@ pub fn dequantize_q4_k_to_f32(raw_blocks: &[u8], out: &mut [f32]) -> KernelResul
 /// `ql[0..128]`, `qh[128..192]`, `scales[192..208]`, `f16 d[208..210]`) into `out: &mut [f32]`.
 /// Exact bit-level match to `dequantize_row_q6_K` in `ggml-quants.c`.
 pub fn dequantize_q6_k_to_f32(raw_blocks: &[u8], out: &mut [f32]) -> KernelResult<()> {
-    if raw_blocks.len() % 210 != 0 || out.len() != (raw_blocks.len() / 210) * 256 {
+    if !raw_blocks.len().is_multiple_of(210) || out.len() != (raw_blocks.len() / 210) * 256 {
         return Err(KernelError::InvalidDimension(
             "Q6_K buffer must be 210-byte super-blocks matching 256 output elements per block",
         ));
@@ -213,7 +213,7 @@ pub fn dequantize_q6_k_to_f32(raw_blocks: &[u8], out: &mut [f32]) -> KernelResul
                 let ql32 = ql_half[l + 32];
                 let qh_byte = qh_half[l];
 
-                let q1 = (((ql0 & 0x0F) | (((qh_byte >> 0) & 3) << 4)) as i8) - 32;
+                let q1 = (((ql0 & 0x0F) | ((qh_byte & 3) << 4)) as i8) - 32;
                 let q2 = (((ql32 & 0x0F) | (((qh_byte >> 2) & 3) << 4)) as i8) - 32;
                 let q3 = (((ql0 >> 4) | (((qh_byte >> 4) & 3) << 4)) as i8) - 32;
                 let q4 = (((ql32 >> 4) | (((qh_byte >> 6) & 3) << 4)) as i8) - 32;

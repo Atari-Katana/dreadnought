@@ -81,7 +81,7 @@ impl DType {
             DType::F32 => Some(numel * 4),
             other => match other.quant_block_spec() {
                 Some((block_elems, block_bytes)) => {
-                    if numel % block_elems != 0 {
+                    if !numel.is_multiple_of(block_elems) {
                         None
                     } else {
                         Some((numel / block_elems) * block_bytes)

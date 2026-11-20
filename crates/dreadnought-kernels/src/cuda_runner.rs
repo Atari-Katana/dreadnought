@@ -1464,7 +1464,7 @@ impl CudaTransformerState {
                     if !accepted.is_empty() {
                         cudarc::driver::result::memcpy_htod_async(
                             *self.d_commit_acc.device_ptr_mut(),
-                            *accepted,
+                            accepted,
                             stream,
                         )?;
                     }

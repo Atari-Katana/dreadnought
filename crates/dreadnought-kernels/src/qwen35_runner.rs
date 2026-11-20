@@ -57,7 +57,7 @@ impl Qwen35ArchConfig {
         if self.full_attention_interval == 0 {
             return false;
         }
-        (il + 1) % self.full_attention_interval != 0
+        !(il + 1).is_multiple_of(self.full_attention_interval)
     }
 
     #[inline]
@@ -90,29 +90,28 @@ impl Qwen35ArchConfig {
             || self.num_active_layers() == 0
             || self.num_q_heads == 0
             || self.num_kv_heads == 0
-            || self.num_q_heads % self.num_kv_heads != 0
+            || !self.num_q_heads.is_multiple_of(self.num_kv_heads)
             || self.head_dim == 0
             || self.rope_dim > self.head_dim
-            || self.rope_dim % 2 != 0
+            || !self.rope_dim.is_multiple_of(2)
         {
             return Err(KernelError::InvalidDimension(
                 "Invalid Qwen3.5 full-attention dimensions",
             ));
         }
-        if self.num_ssm_layers() > 0 {
-            if self.ssm_conv_kernel < 2
+        if self.num_ssm_layers() > 0
+            && (self.ssm_conv_kernel < 2
                 || self.ssm_state_size == 0
                 || self.ssm_group_count == 0
                 || self.ssm_time_step_rank == 0
-                || self.ssm_inner_size % self.ssm_time_step_rank != 0
-                || self.ssm_time_step_rank % self.ssm_group_count != 0
-                || self.ssm_head_v_dim() != self.ssm_state_size
+                || !self.ssm_inner_size.is_multiple_of(self.ssm_time_step_rank)
+                || !self.ssm_time_step_rank.is_multiple_of(self.ssm_group_count)
+                || self.ssm_head_v_dim() != self.ssm_state_size)
             {
                 return Err(KernelError::InvalidDimension(
                     "Invalid Qwen3.5 Gated DeltaNet SSM dimensions",
                 ));
             }
-        }
         Ok(())
     }
 
@@ -643,6 +642,7 @@ impl Qwen35HybridModelRunner {
     /// Executes a single-token forward pass through all active layers, updating `working_ssm`
     /// and appending K/V to `working_kv` (or writing into per-node tree buffers).
     /// Returns logits `[vocab_size]`.
+    #[allow(clippy::too_many_arguments)]
     fn forward_single_token_with_state(
         &self,
         token_id: u32,
@@ -789,14 +789,14 @@ impl Qwen35HybridModelRunner {
                         let q_head = &q_vec[qh * cfg.head_dim..(qh + 1) * cfg.head_dim];
                         let mut max_s = f32::NEG_INFINITY;
 
-                        for t in 0..p_len {
+                        for (t, score_slot) in scores.iter_mut().enumerate().take(p_len) {
                             let k_off = t * kv_dim + kvh * cfg.head_dim;
                             let mut dot = 0.0f32;
                             for d in 0..cfg.head_dim {
                                 dot += q_head[d] * p_k[k_off + d].to_f32();
                             }
                             let s = dot * scale;
-                            scores[t] = s;
+                            *score_slot = s;
                             if s > max_s {
                                 max_s = s;
                             }
@@ -833,8 +833,8 @@ impl Qwen35HybridModelRunner {
                         }
                         let inv_sum = 1.0f32 / sum_exp.max(1e-12);
                         let out_head = &mut attn_concat[qh * cfg.head_dim..(qh + 1) * cfg.head_dim];
-                        for t in 0..p_len {
-                            let w = scores[t] * inv_sum;
+                        for (t, &score) in scores.iter().enumerate().take(p_len) {
+                            let w = score * inv_sum;
                             let v_off = t * kv_dim + kvh * cfg.head_dim;
                             for d in 0..cfg.head_dim {
                                 out_head[d] += w * p_v[v_off + d].to_f32();
@@ -1081,8 +1081,8 @@ mod tests {
                 raw[109] = 0x3C;
             } else if dt == DType::IQ1M {
                 // Ensure F16 scale packed into top nibbles of scales[0..8] is 0x3C00
-                raw[49] = (raw[49] & 0x0F) | 0x00;
-                raw[51] = (raw[51] & 0x0F) | 0x00;
+                raw[49] &= 0x0F;
+                raw[51] &= 0x0F;
                 raw[53] = (raw[53] & 0x0F) | 0xC0;
                 raw[55] = (raw[55] & 0x0F) | 0x30;
             } else {

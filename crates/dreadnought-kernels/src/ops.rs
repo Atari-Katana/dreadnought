@@ -3,6 +3,7 @@ use dreadnought_core::{PageId, PageRelocation};
 use tokio_util::sync::CancellationToken;
 
 /// Fused RMSNorm + Split-Half Rotary Position Embedding (exact mathematical twin of `fused_rmsnorm_rope_f32`).
+#[allow(clippy::too_many_arguments)]
 pub fn fused_rmsnorm_rope_f32(
     x: &[f32],
     norm_weight: &[f32],
@@ -13,7 +14,7 @@ pub fn fused_rmsnorm_rope_f32(
     eps: f32,
     rope_theta: f32,
 ) -> KernelResult<()> {
-    if head_dim == 0 || head_dim % 2 != 0 {
+    if head_dim == 0 || !head_dim.is_multiple_of(2) {
         return Err(KernelError::InvalidDimension(
             "head_dim must be non-zero and even",
         ));
@@ -37,9 +38,9 @@ pub fn fused_rmsnorm_rope_f32(
         inv_freq_heap = vec![0.0f32; half_dim];
         &mut inv_freq_heap[..half_dim]
     };
-    for i in 0..half_dim {
+    for (i, slot) in inv_freq.iter_mut().enumerate() {
         let exponent = (2.0f32 * (i as f32)) / (head_dim as f32);
-        inv_freq[i] = rope_theta.powf(-exponent);
+        *slot = rope_theta.powf(-exponent);
     }
 
     let mut sin_stack = [0.0f32; 128];
@@ -55,8 +56,8 @@ pub fn fused_rmsnorm_rope_f32(
     };
 
     let (w0_slice, w1_slice) = norm_weight.split_at(half_dim);
-    for tok_idx in 0..num_tokens {
-        let pos = positions[tok_idx] as f32;
+    for (tok_idx, &pos_u32) in positions.iter().enumerate() {
+        let pos = pos_u32 as f32;
         for i in 0..half_dim {
             let (sin_a, cos_a) = (pos * inv_freq[i]).sin_cos();
             sin_buf[i] = sin_a;
@@ -149,7 +150,7 @@ pub fn paged_tree_attention_f32(
     out: &mut [f32],
 ) -> KernelResult<()> {
     let d_dim = params.head_dim;
-    if params.num_kv_heads == 0 || params.num_q_heads % params.num_kv_heads != 0 {
+    if params.num_kv_heads == 0 || !params.num_q_heads.is_multiple_of(params.num_kv_heads) {
         return Err(KernelError::InvalidDimension(
             "num_q_heads must be an integer multiple of num_kv_heads (GQA)",
         ));

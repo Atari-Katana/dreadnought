@@ -413,7 +413,7 @@ pub fn compile_json_schema_to_fsm(
 
     let mut jump_table: Vec<Option<(SmallVec<[u32; 16]>, u32)>> = vec![None; num_states];
     let mut chain_bytes = Vec::with_capacity(64);
-    for st_idx in 0..num_states {
+    for (st_idx, jump_slot) in jump_table.iter_mut().enumerate() {
         let st = &dfa.states[st_idx];
         if st.is_terminal || st.edge_count != 1 {
             continue;
@@ -437,7 +437,7 @@ pub fn compile_json_schema_to_fsm(
                 if !encoded_ids.is_empty() && raw_scratch == chain_bytes {
                     let mut inline_ids = SmallVec::new();
                     inline_ids.extend_from_slice(&encoded_ids);
-                    jump_table[st_idx] = Some((inline_ids, walk));
+                    *jump_slot = Some((inline_ids, walk));
                 }
             }
         }

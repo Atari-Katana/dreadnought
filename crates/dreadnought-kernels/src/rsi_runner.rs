@@ -25,6 +25,8 @@ impl<'a> Drop for SandboxSeqGuard<'a> {
     }
 }
 
+type LogitPerturbationHook = Arc<dyn Fn(&EnginePolicy, &mut [f32]) + Send + Sync>;
+
 /// Production Stage 4 RSI `SandboxReplayRunner` benchmarking real wall-clock tokens/sec and
 /// verifying live target-model logit parity (<= 1e-3) across `LlamaQwenModelRunner`
 /// and `SpeculativeDecodeEngine`.
@@ -32,7 +34,7 @@ pub struct LiveModelSandboxReplayRunner {
     target_runner: Arc<LlamaQwenModelRunner>,
     draft_runner: Arc<LlamaQwenModelRunner>,
     sandbox_seq_counter: AtomicU64,
-    logit_perturbation_hook: Option<Arc<dyn Fn(&EnginePolicy, &mut [f32]) + Send + Sync>>,
+    logit_perturbation_hook: Option<LogitPerturbationHook>,
 }
 
 impl LiveModelSandboxReplayRunner {

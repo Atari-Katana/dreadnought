@@ -220,7 +220,7 @@ impl<R: SandboxReplayRunner + 'static, M: PhysicalVramMover + 'static> IdleWarde
                             let more_misses_queued = self
                                 .autotuner
                                 .as_ref()
-                                .map_or(false, |t| t.pending_misses() > 0);
+                                .is_some_and(|t| t.pending_misses() > 0);
                             if rsi_promotions == 0 && !more_misses_queued {
                                 serviced_activity_epoch = Some(current_epoch);
                             }
@@ -545,11 +545,13 @@ mod tests {
             None,
             2,
         ));
-        let mut cfg = WardenConfig::default();
-        cfg.idle_threshold = idle_threshold;
-        cfg.poll_interval = Duration::from_millis(20);
-        cfg.compaction_batch_pages = 8;
-        cfg.max_rsi_steps_per_cycle = 4;
+        let cfg = WardenConfig {
+            idle_threshold,
+            poll_interval: Duration::from_millis(20),
+            compaction_batch_pages: 8,
+            max_rsi_steps_per_cycle: 4,
+            ..Default::default()
+        };
 
         let warden = Arc::new(IdleWarden::new(
             cfg,
@@ -783,9 +785,11 @@ mod tests {
             None,
             1,
         ));
-        let mut cfg = WardenConfig::default();
-        cfg.engram_top_k = 2;
-        cfg.max_pinned_slab_fraction = 0.50;
+        let cfg = WardenConfig {
+            engram_top_k: 2,
+            max_pinned_slab_fraction: 0.50,
+            ..Default::default()
+        };
 
         let warden = IdleWarden::new(cfg, state, radix.clone(), rsi, Arc::new(NoopVramMover))
             .with_prefix_warmer(warmer);
@@ -964,9 +968,11 @@ mod tests {
             None,
             1,
         ));
-        let mut wcfg = WardenConfig::default();
-        wcfg.engram_top_k = 2;
-        wcfg.max_pinned_slab_fraction = 0.50;
+        let wcfg = WardenConfig {
+            engram_top_k: 2,
+            max_pinned_slab_fraction: 0.50,
+            ..Default::default()
+        };
         let warden = IdleWarden::new(wcfg, state, radix.clone(), rsi, Arc::new(NoopVramMover))
             .with_prefix_warmer(warmer);
 

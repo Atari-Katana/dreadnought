@@ -403,8 +403,8 @@ impl LlamaQwenModelRunner {
             let chunk = &prompt_tokens[cursor..cursor + chunk_len];
             let chunk_start_pos = start_pos + (cursor as u32);
             let is_last_chunk = cursor + chunk_len == prompt_tokens.len();
-            for i in 0..chunk_len {
-                positions[i] = chunk_start_pos + (i as u32);
+            for (i, pos_slot) in positions.iter_mut().enumerate().take(chunk_len) {
+                *pos_slot = chunk_start_pos + (i as u32);
             }
 
             let mut st = self.state.lock();
@@ -498,8 +498,8 @@ impl LlamaQwenModelRunner {
                 let len = (full_aligned_tokens.len() - cursor).min(step_cap);
                 let chunk = &full_aligned_tokens[cursor..cursor + len];
                 let start_pos = cursor as u32;
-                for i in 0..len {
-                    positions[i] = start_pos + (i as u32);
+                for (i, pos_slot) in positions.iter_mut().enumerate().take(len) {
+                    *pos_slot = start_pos + (i as u32);
                 }
                 let visible_pages = (cursor + len).div_ceil(self.cfg.tokens_per_page);
                 let page_slice = &borrowed_pages[..visible_pages];
@@ -841,9 +841,8 @@ impl TargetTreeRunner for LlamaQwenModelRunner {
                 ..
             } = *st;
             let seq_pages = &seq_tables[&seq_id];
-            for layer_idx in 0..self.cfg.num_layers {
+            for (layer_idx, slab) in layer_kv_slabs.iter_mut().enumerate().take(self.cfg.num_layers) {
                 let (ref src_tk, ref src_tv) = pending_tree.layer_tree_kv[layer_idx];
-                let slab = &mut layer_kv_slabs[layer_idx];
                 for (step_offset, &local_node) in accepted_kv_node_indices.iter().enumerate() {
                     let abs_pos = (prefix_kv_len as usize) + step_offset;
                     let page_id = seq_pages[abs_pos / self.cfg.tokens_per_page].0 as usize;

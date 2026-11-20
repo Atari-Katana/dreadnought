@@ -777,7 +777,7 @@ pub fn dot_q6_k_row(w_blocks: &[u8], x_row: &[f32]) -> f32 {
                     let ql32 = ql_hi[l];
                     let qhb = qh_s[l];
 
-                    let q1 = (((ql0 & 0x0F) | (((qhb >> 0) & 3) << 4)) as i8 - 32) as f32;
+                    let q1 = (((ql0 & 0x0F) | ((qhb & 3) << 4)) as i8 - 32) as f32;
                     let q2 = (((ql32 & 0x0F) | (((qhb >> 2) & 3) << 4)) as i8 - 32) as f32;
                     let q3 = (((ql0 >> 4) | (((qhb >> 4) & 3) << 4)) as i8 - 32) as f32;
                     let q4 = (((ql32 >> 4) | (((qhb >> 6) & 3) << 4)) as i8 - 32) as f32;

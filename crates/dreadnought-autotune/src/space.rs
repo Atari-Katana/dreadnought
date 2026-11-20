@@ -152,19 +152,15 @@ impl KernelTileConfig {
 
 /// Generates valid candidate tile configs for `key`, pruning any tile whose shared-memory
 /// staging exceeds `hw.max_shared_mem_per_block` or wastes SMs on small decode batches.
+type TileChoiceGrid<'a> = (&'a [u32], &'a [u32], &'a [u32], &'a [u32], &'a [u32], &'a [u32]);
+
 pub fn generate_tile_candidates(
     hw: &HardwareFingerprint,
     key: &TuningKey,
 ) -> Vec<KernelTileConfig> {
     let mut out = Vec::with_capacity(32);
-    let (m_choices, n_choices, k_choices, warp_choices, stage_choices, split_choices): (
-        &[u32],
-        &[u32],
-        &[u32],
-        &[u32],
-        &[u32],
-        &[u32],
-    ) = match key.op {
+    let (m_choices, n_choices, k_choices, warp_choices, stage_choices, split_choices): TileChoiceGrid<'_> =
+        match key.op {
         TunableOpKind::PagedDecodeAttention | TunableOpKind::SpeculativeTreeAttention => (
             &[16, 32, 64],
             &[32, 64, 128],
