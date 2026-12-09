@@ -904,6 +904,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "infernix-tools"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "hex",
+ "infernix-artifact",
+ "infernix-core",
+ "infernix-models",
+ "infernix-ops",
+ "infernix-product",
+ "infernix-runtime",
+ "infernix-text",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

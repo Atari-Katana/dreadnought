@@ -1,0 +1,181 @@
+//! `infernix-tools` unified auxiliary utilities: artifact inspect/validate,
+//! Safetensors->v3 conversion, TOML config generation, GPU benchmarks, and reproducible digest.
+
+mod bench_cmd;
+mod convert_cmd;
+mod inspect_cmd;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use bench_cmd::{cmd_bench_gpu, cmd_digest};
+use convert_cmd::{cmd_convert_safetensors, cmd_gen_config};
+use inspect_cmd::{cmd_inspect, cmd_validate};
+
+fn usage(argv0: &str) -> String {
+    format!(
+        "usage: {argv0} <subcommand> [options]\n\n\
+         subcommands:\n  \
+           inspect <artifact.infernix> [--json]\n  \
+           validate <artifact.infernix>\n  \
+           convert-safetensors --input-dir DIR --output OUT.infernix [--shard-mib N]\n  \
+           gen-config <artifact.infernix> --out FILE.toml [--device N]\n  \
+           bench-gpu [--device N] [--m M] [--n N] [--k K] [--iters N]\n  \
+           digest <artifact.infernix> [--prompt TEXT] [--max-new N] [--device N]\n  \
+           --version | --help"
+    )
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    let argv0 = args.first().map(String::as_str).unwrap_or("infernix-tools");
+    let Some(cmd) = args.get(1).map(String::as_str) else {
+        return Err(usage(argv0));
+    };
+    if cmd == "--help" || cmd == "-h" {
+        println!("{}", usage(argv0));
+        return Ok(());
+    }
+    if cmd == "--version" {
+        println!("infernix-tools {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    let rest = &args[2..];
+    match cmd {
+        "inspect" => {
+            let mut art = PathBuf::new();
+            let mut json_out = false;
+            for a in rest {
+                if a == "--json" {
+                    json_out = true;
+                } else if art.as_os_str().is_empty() && !a.starts_with('-') {
+                    art = PathBuf::from(a);
+                } else {
+                    return Err(format!("unknown inspect option '{a}'"));
+                }
+            }
+            if art.as_os_str().is_empty() {
+                return Err("inspect requires <artifact.infernix>".into());
+            }
+            cmd_inspect(&art, json_out)
+        }
+        "validate" => {
+            let art = rest
+                .first()
+                .ok_or("validate requires <artifact.infernix>")?;
+            cmd_validate(&PathBuf::from(art))
+        }
+        "convert-safetensors" => {
+            let mut input_dir = PathBuf::new();
+            let mut output = PathBuf::new();
+            let mut shard_mib: Option<u64> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let next = |idx: &mut usize| -> Result<String, String> {
+                    *idx += 1;
+                    rest.get(*idx).cloned().ok_or("missing option value".into())
+                };
+                match rest[i].as_str() {
+                    "--input-dir" => input_dir = PathBuf::from(next(&mut i)?),
+                    "--output" => output = PathBuf::from(next(&mut i)?),
+                    "--shard-mib" => {
+                        shard_mib = Some(next(&mut i)?.parse().map_err(|_| "invalid --shard-mib")?);
+                    }
+                    other => return Err(format!("unknown convert-safetensors option '{other}'")),
+                }
+                i += 1;
+            }
+            if input_dir.as_os_str().is_empty() || output.as_os_str().is_empty() {
+                return Err("convert-safetensors requires --input-dir DIR and --output OUT".into());
+            }
+            cmd_convert_safetensors(&input_dir, &output, shard_mib)
+        }
+        "gen-config" => {
+            let mut art = PathBuf::new();
+            let mut out = PathBuf::new();
+            let mut device = 0i32;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let next = |idx: &mut usize| -> Result<String, String> {
+                    *idx += 1;
+                    rest.get(*idx).cloned().ok_or("missing option value".into())
+                };
+                match rest[i].as_str() {
+                    "--out" => out = PathBuf::from(next(&mut i)?),
+                    "--device" => device = next(&mut i)?.parse().map_err(|_| "invalid --device")?,
+                    s if !s.starts_with('-') && art.as_os_str().is_empty() => {
+                        art = PathBuf::from(s);
+                    }
+                    other => return Err(format!("unknown gen-config option '{other}'")),
+                }
+                i += 1;
+            }
+            if art.as_os_str().is_empty() || out.as_os_str().is_empty() {
+                return Err("gen-config requires <artifact.infernix> and --out FILE.toml".into());
+            }
+            cmd_gen_config(&art, &out, device)
+        }
+        "bench-gpu" => {
+            let (mut device, mut m, mut n, mut k, mut iters) =
+                (0i32, 1usize, 4096usize, 4096usize, 20usize);
+            let mut i = 0usize;
+            while i < rest.len() {
+                let next = |idx: &mut usize| -> Result<String, String> {
+                    *idx += 1;
+                    rest.get(*idx).cloned().ok_or("missing option value".into())
+                };
+                match rest[i].as_str() {
+                    "--device" => device = next(&mut i)?.parse().map_err(|_| "invalid --device")?,
+                    "--m" => m = next(&mut i)?.parse().map_err(|_| "invalid --m")?,
+                    "--n" => n = next(&mut i)?.parse().map_err(|_| "invalid --n")?,
+                    "--k" => k = next(&mut i)?.parse().map_err(|_| "invalid --k")?,
+                    "--iters" => iters = next(&mut i)?.parse().map_err(|_| "invalid --iters")?,
+                    other => return Err(format!("unknown bench-gpu option '{other}'")),
+                }
+                i += 1;
+            }
+            cmd_bench_gpu(device, m, n, k, iters)
+        }
+        "digest" => {
+            let mut art = PathBuf::new();
+            let mut prompt = String::from("hello");
+            let mut max_new = 8u32;
+            let mut device = 0i32;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let next = |idx: &mut usize| -> Result<String, String> {
+                    *idx += 1;
+                    rest.get(*idx).cloned().ok_or("missing option value".into())
+                };
+                match rest[i].as_str() {
+                    "--prompt" => prompt = next(&mut i)?,
+                    "--max-new" => {
+                        max_new = next(&mut i)?.parse().map_err(|_| "invalid --max-new")?
+                    }
+                    "--device" => device = next(&mut i)?.parse().map_err(|_| "invalid --device")?,
+                    s if !s.starts_with('-') && art.as_os_str().is_empty() => {
+                        art = PathBuf::from(s);
+                    }
+                    other => return Err(format!("unknown digest option '{other}'")),
+                }
+                i += 1;
+            }
+            if art.as_os_str().is_empty() {
+                return Err("digest requires <artifact.infernix>".into());
+            }
+            cmd_digest(&art, &prompt, max_new, device)
+        }
+        other => Err(format!("unknown subcommand '{other}'\n\n{}", usage(argv0))),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}

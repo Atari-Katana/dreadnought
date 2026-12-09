@@ -16,6 +16,7 @@ members = [
     "apps/infernix-launcher",
     "apps/infernix-perplexity",
     "apps/infernix-certify",
+    "apps/infernix-tools",
 ]
 
 [workspace.package]
