@@ -259,6 +259,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "infernix-runtime"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "infernix-artifact",
+ "infernix-core",
+ "infernix-models",
+ "infernix-ops",
+ "infernix-text",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "infernix-text"
 version = "0.1.0"
 dependencies = [

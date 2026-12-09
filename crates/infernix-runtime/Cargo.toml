@@ -1,0 +1,21 @@
+[package]
+name = "infernix-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+infernix-core = { workspace = true }
+infernix-artifact = { workspace = true }
+infernix-text = { workspace = true }
+infernix-ops = { workspace = true }
+infernix-models = { workspace = true }
+
+half = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+xxhash-rust = { workspace = true }
+
+[lints]
+workspace = true

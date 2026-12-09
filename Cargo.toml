@@ -7,6 +7,7 @@ members = [
     "crates/infernix-text",
     "crates/infernix-media",
     "crates/infernix-models",
+    "crates/infernix-runtime",
 ]
 
 [workspace.package]
@@ -28,6 +29,7 @@ infernix-ops = { path = "crates/infernix-ops" }
 infernix-text = { path = "crates/infernix-text" }
 infernix-media = { path = "crates/infernix-media" }
 infernix-models = { path = "crates/infernix-models" }
+infernix-runtime = { path = "crates/infernix-runtime" }
 
 base64 = "0.22"
 fancy-regex = "0.14"

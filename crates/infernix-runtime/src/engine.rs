@@ -1,0 +1,272 @@
+//! Thread-safe `Engine` lifecycle, `Engine::plan()`, request submission/cancellation,
+//! causal scoring, and graceful shutdown (`runtime/engine/engine.cpp`).
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+use infernix_core::cuda::{CudaContext, inspect_device};
+use infernix_core::host_system::{host_memory_snapshot, query_vram_budget};
+use infernix_models::load_options::LoadOptions;
+use infernix_models::registry::architecture_name;
+
+use crate::engine_worker::{
+    EngineWorkerState, QueuedGeneration, ScoreJob, WorkerQueue, WorkerShared,
+};
+use crate::error::{RuntimeError, RuntimeResult};
+use crate::kv_capacity::{
+    SequenceCapacityCurve, plan_ram_totals, planned_start_device_bytes, resolve_kv_capacity,
+};
+use crate::lane_exec::TokenCallback;
+use crate::model_program::inspect_artifact_metadata;
+use crate::types::{
+    EngineOptions, EnginePlan, EnginePlanGpu, EnginePlanRam, EnginePlanVram, GenerationRequest,
+    GenerationResult, MAX_CONCURRENCY, ModelMetadata, RuntimeStats, ScoreOptions, ScoreResult,
+};
+
+pub struct GenerationHandle {
+    pub request_id: u64,
+    cancelled: Arc<AtomicBool>,
+    rx: Receiver<RuntimeResult<GenerationResult>>,
+}
+
+impl GenerationHandle {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn wait(self) -> RuntimeResult<GenerationResult> {
+        self.rx.recv().map_err(|_| RuntimeError::ShuttingDown)?
+    }
+}
+
+/// Asynchronous multi-lane inference & scoring engine managing a bound CUDA worker thread.
+pub struct Engine {
+    opts: EngineOptions,
+    metadata: ModelMetadata,
+    shared: Arc<WorkerShared>,
+    next_id: AtomicU64,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Engine {
+    /// Inspects hardware VRAM/RAM + artifact geometry to predict exact residency and KV limits.
+    pub fn plan(artifact_path: &Path, opts: &EngineOptions) -> RuntimeResult<EnginePlan> {
+        let dev_info = inspect_device(opts.device_ordinal)?;
+        let ctx = CudaContext::new(opts.device_ordinal)?;
+        let vram_snap = query_vram_budget(&ctx)?;
+        let host_snap = host_memory_snapshot()?;
+        let meta = inspect_artifact_metadata(artifact_path)?;
+
+        let curve = SequenceCapacityCurve {
+            main_page_tokens: 64,
+            minimum_main_page_groups: 1,
+            maximum_main_page_groups: (meta.max_position_embeddings / 64).max(1),
+            minimum_device_reservation_bytes: 16 << 20,
+            bytes_per_additional_main_page_group: 4 << 20,
+        };
+        let planned_dev_weights = planned_start_device_bytes(&[meta.weights_bytes]);
+        let free_after_weights =
+            (vram_snap.device_free as usize).saturating_sub(planned_dev_weights as usize);
+        let headroom = 64usize << 20;
+
+        let mut plan = EnginePlan {
+            arch: Some(architecture_name(meta.arch).to_owned()),
+            fits: true,
+            error: None,
+            gpu: EnginePlanGpu {
+                name: dev_info.name,
+                total_bytes: vram_snap.device_total,
+                free_bytes: vram_snap.device_free,
+                budget_bytes: None,
+            },
+            vram: EnginePlanVram {
+                weights_bytes: meta.weights_bytes,
+                minimum_reservation_bytes: curve.minimum_device_reservation_bytes,
+                bytes_per_page_group: curve.bytes_per_additional_main_page_group,
+                page_group_tokens: curve.main_page_tokens,
+                headroom_bytes: headroom,
+                ..EnginePlanVram::default()
+            },
+            ram: EnginePlanRam {
+                total_bytes: host_snap.total_physical,
+                available_bytes: host_snap.available_physical,
+                ram_free_bytes: opts.ram_free_bytes,
+                planned_bytes: 0,
+                left_bytes: 0,
+            },
+        };
+
+        match resolve_kv_capacity(opts.kv_capacity, &curve, free_after_weights, headroom) {
+            Ok(res) => {
+                plan.vram.kv_tokens = res.resolved_tokens;
+                plan.vram.planned_bytes =
+                    planned_dev_weights + res.runtime_reservation_bytes as u64;
+                plan.vram.left_bytes =
+                    (vram_snap.device_free).saturating_sub(plan.vram.planned_bytes);
+            }
+            Err(e) => {
+                plan.fits = false;
+                plan.error = Some(e.to_string());
+            }
+        }
+        plan_ram_totals(&mut plan, 0);
+        Ok(plan)
+    }
+
+    /// Loads model weights on the CUDA worker thread and starts the scheduling/decode loop.
+    pub fn start(opts: EngineOptions) -> RuntimeResult<Self> {
+        if opts.concurrency == 0 || opts.concurrency > MAX_CONCURRENCY {
+            return Err(RuntimeError::InvalidOptions(format!(
+                "concurrency must be in 1..={MAX_CONCURRENCY}, got {}",
+                opts.concurrency
+            )));
+        }
+        if opts.max_queued == 0 {
+            return Err(RuntimeError::InvalidOptions(
+                "max_queued must be >= 1".into(),
+            ));
+        }
+        let load_opts = LoadOptions {
+            purpose: opts.purpose,
+            lora: opts.lora.clone(),
+            ablate: opts.ablate.clone(),
+            speculative: opts.speculative.backend,
+            proposal_head: opts.speculative.proposal_head,
+            draft_model: opts.speculative.draft_model.clone(),
+            ..LoadOptions::default()
+        };
+        let shared = Arc::new(WorkerShared {
+            queue: Mutex::new(WorkerQueue {
+                stopping: false,
+                fresh: VecDeque::new(),
+                score_jobs: VecDeque::new(),
+            }),
+            cv: Condvar::new(),
+            stats: Mutex::new(RuntimeStats::default()),
+        });
+        let max_seq = match opts.max_context_tokens {
+            Some(m) => m as usize,
+            None => match opts.kv_capacity.mode {
+                crate::types::KvCapacityMode::Explicit => opts.kv_capacity.explicit_tokens as usize,
+                crate::types::KvCapacityMode::Automatic => 4096,
+            },
+        };
+        let (handle, metadata) =
+            EngineWorkerState::spawn(opts.clone(), load_opts, max_seq, Arc::clone(&shared))?;
+
+        Ok(Self {
+            opts,
+            metadata,
+            shared,
+            next_id: AtomicU64::new(1),
+            worker: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn submit(
+        &self,
+        req: GenerationRequest,
+        on_token: Option<TokenCallback>,
+    ) -> RuntimeResult<GenerationHandle> {
+        if req.prompt_tokens.is_empty() {
+            return Err(RuntimeError::InvalidOptions(
+                "generation request prompt_tokens cannot be empty".into(),
+            ));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut q = self.shared.queue.lock().unwrap();
+            if q.stopping {
+                return Err(RuntimeError::ShuttingDown);
+            }
+            if q.fresh.len() >= self.opts.max_queued {
+                return Err(RuntimeError::QueueFull(self.opts.max_queued));
+            }
+            let item = QueuedGeneration {
+                id,
+                admission_bypasses: 0,
+                req,
+                cancelled: Arc::clone(&cancelled),
+                on_token,
+                done_tx: tx,
+            };
+            if item.req.decision {
+                let mut at = q.fresh.len();
+                while at > 0 && !q.fresh[at - 1].req.decision {
+                    at -= 1;
+                }
+                q.fresh.insert(at, item);
+            } else {
+                q.fresh.push_back(item);
+            }
+        }
+        self.shared.cv.notify_all();
+        Ok(GenerationHandle {
+            request_id: id,
+            cancelled,
+            rx,
+        })
+    }
+
+    pub fn generate(&self, req: GenerationRequest) -> RuntimeResult<GenerationResult> {
+        self.submit(req, None)?.wait()
+    }
+
+    pub fn score(
+        &self,
+        tokens: Vec<i32>,
+        first_target: usize,
+        opts: ScoreOptions,
+    ) -> RuntimeResult<ScoreResult> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut q = self.shared.queue.lock().unwrap();
+            if q.stopping {
+                return Err(RuntimeError::ShuttingDown);
+            }
+            q.score_jobs.push_back(ScoreJob {
+                tokens,
+                first_target,
+                apply_ablate: opts.apply_ablate,
+                done_tx: tx,
+            });
+        }
+        self.shared.cv.notify_all();
+        rx.recv().map_err(|_| RuntimeError::ShuttingDown)?
+    }
+
+    pub fn metadata(&self) -> &ModelMetadata {
+        &self.metadata
+    }
+
+    pub fn stats(&self) -> RuntimeStats {
+        *self.shared.stats.lock().unwrap()
+    }
+
+    pub fn shutdown(&self) {
+        {
+            let mut q = self.shared.queue.lock().unwrap();
+            q.stopping = true;
+        }
+        self.shared.cv.notify_all();
+        if let Some(h) = self.worker.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
