@@ -71,11 +71,11 @@
 
 | ID | Capability | Reference Source | Status | Notes |
 |---|---|---|---|---|
-| TXT-01 | BPE Tokenizers (`Qwen`, `Qwen4` tiktoken `ignore_merges`, `Inkling` o200k-style) + Unicode NFC | `src/text/tokenizer.cpp`, `unicode.cpp` | Analyzed | |
-| TXT-02 | Jinja2 chat template engine with literal spans & source-coordinate tracking | `src/text/jinja.cpp`, `third_party/llama-jinja` | Analyzed | Role lowering (`developer`/`late_system`) |
-| TXT-03 | Constrained grammar engine (GBNF, Regex, JSON Object, JSON Schema, Choice, Tool Call grammars) | `src/text/grammar.cpp`, `json_schema.cpp`, `schema_composition.cpp`, `third_party/xgrammar` | Analyzed | Shared per-vocab compiled grammar cache |
-| MED-01 | Image/video decoding & resizing (JPEG, PNG, FFmpeg, Pillow resize) & single-flight cache | `src/media/decode/`, `src/product/media_acquire/` | Analyzed | Local path, HTTP(S), base64 data URI |
-| MED-02 | PDF rasterization via PDFium | `src/media/pdf/` | Analyzed | Optional external `pdfium` shared library |
+| TXT-01 | BPE Tokenizers (`Qwen`, `Qwen4` tiktoken `ignore_merges`, `Inkling` o200k-style) + Unicode NFC | `src/text/tokenizer.cpp`, `unicode.cpp` | Tested | Implemented & tested in `crates/infernix-text` (`tokenizer`, `tokenizer_parse`, `tokenizer_bytes`) |
+| TXT-02 | Jinja2 chat template engine with literal spans & source-coordinate tracking | `src/text/jinja.cpp`, `third_party/llama-jinja` | Tested | Implemented in `crates/infernix-text::jinja` (`minijinja` + role lowering; literal spans verified) |
+| TXT-03 | Constrained grammar engine (GBNF, Regex, JSON Object, JSON Schema, Choice, Tool Call grammars) | `src/text/grammar.cpp`, `json_schema.cpp`, `schema_composition.cpp`, `third_party/xgrammar` | Tested | GBNF, Regex, JSON Object/Schema, Choice, ReasoningFraming & GrammarCache tested in `crates/infernix-text`; tool-call `schema_composition` helpers deferred to serving integration |
+| MED-01 | Image/video decoding & resizing (JPEG, PNG, FFmpeg, Pillow resize) & single-flight cache | `src/media/decode/`, `src/product/media_acquire/` | Tested | `IFXRGB24`/PNG/JPEG/WebP/GIF/BMP decode, Pillow Keys `a=-0.5` bicubic resize, `smart_resize`, local path & base64 data URI acquisition tested in `crates/infernix-media`; FFmpeg video decoding & HTTP(S) remote fetch deferred to serving/video stage |
+| MED-02 | PDF rasterization via PDFium | `src/media/pdf/` | Tested | Dynamic `libpdfium.so` FFI + `render_size` tested in `crates/infernix-media::pdf`; runtime PDF text/raster calls honestly report unavailable if `libpdfium.so` is absent on host |
 
 ## 7. Runtime, Scheduling, Prefix Cache & Speculation (`src/runtime/`)
 

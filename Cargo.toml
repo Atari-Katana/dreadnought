@@ -4,6 +4,8 @@ members = [
     "crates/infernix-core",
     "crates/infernix-artifact",
     "crates/infernix-ops",
+    "crates/infernix-text",
+    "crates/infernix-media",
 ]
 
 [workspace.package]
@@ -22,13 +24,20 @@ all = "warn"
 infernix-core = { path = "crates/infernix-core" }
 infernix-artifact = { path = "crates/infernix-artifact" }
 infernix-ops = { path = "crates/infernix-ops" }
+infernix-text = { path = "crates/infernix-text" }
+infernix-media = { path = "crates/infernix-media" }
 
+base64 = "0.22"
+fancy-regex = "0.14"
 half = "2.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 libc = "0.2"
 libloading = "0.8"
+minijinja = "2"
 parking_lot = "0.12"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 thiserror = "2.0"
+unicode-normalization = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

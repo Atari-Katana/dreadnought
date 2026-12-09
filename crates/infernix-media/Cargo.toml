@@ -1,0 +1,17 @@
+[package]
+name = "infernix-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+infernix-core.workspace = true
+base64.workspace = true
+image.workspace = true
+libloading.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

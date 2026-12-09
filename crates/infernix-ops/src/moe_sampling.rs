@@ -8,8 +8,10 @@ use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
 use crate::error::{OpsError, OpsResult};
 use crate::kernel_cache::{KernelCache, grid_1d};
 
-const KERNEL_SRC: &str = include_str!("../kernels/moe_sampling.cu");
-const MOD_NAME: &str = "moe_sampling.cu";
+const MOE_SRC: &str = include_str!("../kernels/moe.cu");
+const SAMPLING_SRC: &str = include_str!("../kernels/sampling.cu");
+const MOE_MOD: &str = "moe.cu";
+const SAMPLING_MOD: &str = "sampling.cu";
 const BLOCK: u32 = 256;
 
 /// Routes `[tokens, num_experts]` FP32 gating logits to top-k expert IDs (`i32`) and weights (`f32`).
@@ -39,7 +41,7 @@ pub fn moe_router_topk_f32(
     let mut sig_i32 = i32::from(use_sigmoid);
     let mut ren_i32 = i32::from(renorm);
 
-    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let module = cache.get_or_compile(ctx, MOE_MOD, MOE_SRC)?;
     let func = module.function("moe_router_topk_f32_kernel")?;
     let (mut pl, mut pb, mut pi, mut pw) = (
         logits_f32,
@@ -88,7 +90,7 @@ pub fn moe_weighted_combine_bf16(
         .checked_mul(hidden_dim)
         .ok_or_else(|| OpsError::InvalidShape("moe_weighted_combine overflow".into()))?;
 
-    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let module = cache.get_or_compile(ctx, MOE_MOD, MOE_SRC)?;
     let func = module.function("moe_weighted_combine_bf16_kernel")?;
     let (mut peo, mut pew, mut po) = (expert_outputs_bf16, expert_weights_f32, out_bf16);
     let mut params: [*mut c_void; 6] = [
@@ -128,7 +130,7 @@ pub fn apply_token_mask_f32(
     }
     let mut vs_u32 = u32::try_from(vocab_size)
         .map_err(|_| OpsError::InvalidShape("vocab_size overflows u32".into()))?;
-    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let module = cache.get_or_compile(ctx, SAMPLING_MOD, SAMPLING_SRC)?;
     let func = module.function("apply_token_mask_f32_kernel")?;
     let (mut pl, mut pm) = (logits_f32, bitmask_u32);
     let mut params: [*mut c_void; 3] = [
@@ -163,7 +165,7 @@ pub fn argmax_f32(
     }
     let mut vs_u32 = u32::try_from(vocab_size)
         .map_err(|_| OpsError::InvalidShape("vocab_size overflows u32".into()))?;
-    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let module = cache.get_or_compile(ctx, SAMPLING_MOD, SAMPLING_SRC)?;
     let func = module.function("argmax_f32_kernel")?;
     let (mut pl, mut po) = (logits_f32, out_token_i32);
     let mut params: [*mut c_void; 3] = [
@@ -200,11 +202,11 @@ pub fn sample_logits_f32(
         .map_err(|_| OpsError::InvalidShape("vocab_size overflows u32".into()))?;
     let mut temp = temperature;
     let mut tk = top_k;
-    let mut tp = top_p;
-    let mut mp = min_p;
+    let mut tp = top_p.clamp(0.0, 1.0);
+    let mut mp = min_p.clamp(0.0, 1.0);
     let mut sd = seed;
 
-    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let module = cache.get_or_compile(ctx, SAMPLING_MOD, SAMPLING_SRC)?;
     let func = module.function("sample_logits_f32_kernel")?;
     let (mut pl, mut po) = (logits_f32, out_token_i32);
     let mut params: [*mut c_void; 8] = [
