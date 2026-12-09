@@ -2,8 +2,8 @@
 //! multi-lane prefill/decode coordination, and prefix-cache snapshot publishing.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Instant;
 
@@ -12,47 +12,17 @@ use infernix_core::kv_format::PAGED_KV_PAGE_SIZE;
 use infernix_models::load_options::LoadOptions;
 
 use crate::error::{RuntimeError, RuntimeResult};
-use crate::lane_exec::{
-    ActiveLane, CompletionTx, TokenCallback, decode_one_lane, init_active_lane, run_prefill_chunk,
+use crate::lane_exec::{ActiveLane, decode_one_lane, init_active_lane, run_prefill_chunk};
+pub use crate::lane_exec::{
+    LogitsJob, LogitsTx, QueuedGeneration, ScoreJob, ScoreTx, WorkerQueue, WorkerShared,
 };
 use crate::model_program::{HostStateSnapshot, LoadedModel};
 use crate::prefix_index::{PrefixCacheIndex, SnapshotKind, SnapshotRef};
 use crate::scheduler::{RequestSlotState, ScheduledRequest, Scheduler};
 use crate::speculative::{DraftCalibration, NgramProposer};
 use crate::types::{
-    EngineOptions, FinishReason, GenerationRequest, GenerationResult, MAX_CONCURRENCY,
-    ModelMetadata, RuntimeStats, ScoreResult,
+    EngineOptions, FinishReason, GenerationResult, MAX_CONCURRENCY, ModelMetadata, SlotSnapshot,
 };
-
-pub type ScoreTx = std::sync::mpsc::Sender<RuntimeResult<ScoreResult>>;
-
-pub struct QueuedGeneration {
-    pub id: u64,
-    pub admission_bypasses: u32,
-    pub req: GenerationRequest,
-    pub cancelled: Arc<AtomicBool>,
-    pub on_token: Option<TokenCallback>,
-    pub done_tx: CompletionTx,
-}
-
-pub struct ScoreJob {
-    pub tokens: Vec<i32>,
-    pub first_target: usize,
-    pub apply_ablate: bool,
-    pub done_tx: ScoreTx,
-}
-
-pub struct WorkerShared {
-    pub queue: Mutex<WorkerQueue>,
-    pub cv: Condvar,
-    pub stats: Mutex<RuntimeStats>,
-}
-
-pub struct WorkerQueue {
-    pub stopping: bool,
-    pub fresh: VecDeque<QueuedGeneration>,
-    pub score_jobs: VecDeque<ScoreJob>,
-}
 
 pub struct EngineWorkerState {
     ctx: CudaContext,
@@ -135,11 +105,12 @@ impl EngineWorkerState {
             return;
         }
         loop {
-            let score_job = {
+            let (score_job, logits_job) = {
                 let mut q = self.shared.queue.lock().unwrap();
                 while !q.stopping
                     && q.fresh.is_empty()
                     && q.score_jobs.is_empty()
+                    && q.logits_jobs.is_empty()
                     && self.slots.iter().all(Option::is_none)
                 {
                     q = self.shared.cv.wait(q).unwrap();
@@ -148,12 +119,12 @@ impl EngineWorkerState {
                     && self.slots.iter().all(Option::is_none)
                     && q.fresh.is_empty()
                     && q.score_jobs.is_empty()
+                    && q.logits_jobs.is_empty()
                 {
                     break;
                 }
-                q.score_jobs.pop_front()
+                (q.score_jobs.pop_front(), q.logits_jobs.pop_front())
             };
-
             if let Some(job) = score_job {
                 let res = self.model.causal_score(
                     &self.ctx,
@@ -166,13 +137,48 @@ impl EngineWorkerState {
                 let _ = job.done_tx.send(res);
                 continue;
             }
-
+            if let Some(ljob) = logits_job {
+                let res = self.model.last_token_logits(
+                    &self.ctx,
+                    &self.stream,
+                    &ljob.tokens,
+                    ljob.apply_ablate,
+                    self.max_seq,
+                );
+                let _ = ljob.done_tx.send(res);
+                continue;
+            }
             self.admit_waiting();
             self.cancel_aborted();
             self.step_one_prefill();
             self.step_decode_round();
             self.retire_finished();
+            self.publish_slots_snapshot();
         }
+    }
+
+    fn publish_slots_snapshot(&self) {
+        let snap: Vec<SlotSnapshot> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| match slot {
+                Some(a) => SlotSnapshot {
+                    lane: i as u32,
+                    busy: true,
+                    request_id: Some(a.sched.id),
+                    decision: a.sched.is_decision,
+                    prefill_remaining: a.sched.prefill_remaining_tokens,
+                    generated_tokens: a.generated.len() as u32,
+                },
+                None => SlotSnapshot {
+                    lane: i as u32,
+                    busy: false,
+                    ..SlotSnapshot::default()
+                },
+            })
+            .collect();
+        *self.shared.slots_snapshot.lock().unwrap() = snap;
     }
 
     fn admit_waiting(&mut self) {
@@ -450,6 +456,11 @@ impl EngineWorkerState {
         }
         while let Some(s) = q.score_jobs.pop_front() {
             let _ = s
+                .done_tx
+                .send(Err(RuntimeError::InvalidOptions(msg.clone())));
+        }
+        while let Some(l) = q.logits_jobs.pop_front() {
+            let _ = l
                 .done_tx
                 .send(Err(RuntimeError::InvalidOptions(msg.clone())));
         }

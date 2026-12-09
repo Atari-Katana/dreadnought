@@ -1,0 +1,18 @@
+[package]
+name = "infernix-perplexity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+infernix-core = { workspace = true }
+infernix-artifact = { workspace = true }
+infernix-text = { workspace = true }
+infernix-models = { workspace = true }
+infernix-runtime = { workspace = true }
+infernix-product = { workspace = true }
+
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

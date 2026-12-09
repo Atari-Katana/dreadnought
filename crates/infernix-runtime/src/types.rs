@@ -414,3 +414,13 @@ pub struct ModelMetadata {
     pub eos_token_id: Option<i32>,
     pub weights_bytes: u64,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SlotSnapshot {
+    pub lane: u32,
+    pub busy: bool,
+    pub request_id: Option<u64>,
+    pub decision: bool,
+    pub prefill_remaining: u32,
+    pub generated_tokens: u32,
+}

@@ -14,7 +14,7 @@ use infernix_models::load_options::LoadOptions;
 use infernix_models::registry::architecture_name;
 
 use crate::engine_worker::{
-    EngineWorkerState, QueuedGeneration, ScoreJob, WorkerQueue, WorkerShared,
+    EngineWorkerState, LogitsJob, QueuedGeneration, ScoreJob, WorkerQueue, WorkerShared,
 };
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::kv_capacity::{
@@ -25,6 +25,7 @@ use crate::model_program::inspect_artifact_metadata;
 use crate::types::{
     EngineOptions, EnginePlan, EnginePlanGpu, EnginePlanRam, EnginePlanVram, GenerationRequest,
     GenerationResult, MAX_CONCURRENCY, ModelMetadata, RuntimeStats, ScoreOptions, ScoreResult,
+    SlotSnapshot,
 };
 
 pub struct GenerationHandle {
@@ -148,9 +149,18 @@ impl Engine {
                 stopping: false,
                 fresh: VecDeque::new(),
                 score_jobs: VecDeque::new(),
+                logits_jobs: VecDeque::new(),
             }),
             cv: Condvar::new(),
             stats: Mutex::new(RuntimeStats::default()),
+            slots_snapshot: Mutex::new(
+                (0..opts.concurrency.clamp(1, MAX_CONCURRENCY))
+                    .map(|l| SlotSnapshot {
+                        lane: l,
+                        ..SlotSnapshot::default()
+                    })
+                    .collect(),
+            ),
         });
         let max_seq = match opts.max_context_tokens {
             Some(m) => m as usize,
@@ -245,8 +255,41 @@ impl Engine {
         rx.recv().map_err(|_| RuntimeError::ShuttingDown)?
     }
 
+    pub fn next_token_logits(
+        &self,
+        tokens: Vec<i32>,
+        apply_ablate: bool,
+    ) -> RuntimeResult<Vec<f32>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut q = self.shared.queue.lock().unwrap();
+            if q.stopping {
+                return Err(RuntimeError::ShuttingDown);
+            }
+            q.logits_jobs.push_back(LogitsJob {
+                tokens,
+                apply_ablate,
+                done_tx: tx,
+            });
+        }
+        self.shared.cv.notify_all();
+        rx.recv().map_err(|_| RuntimeError::ShuttingDown)?
+    }
+
     pub fn metadata(&self) -> &ModelMetadata {
         &self.metadata
+    }
+
+    pub fn options(&self) -> &EngineOptions {
+        &self.opts
+    }
+
+    pub fn is_available(&self) -> bool {
+        !self.shared.queue.lock().unwrap().stopping
+    }
+
+    pub fn slots_snapshot(&self) -> Vec<SlotSnapshot> {
+        self.shared.slots_snapshot.lock().unwrap().clone()
     }
 
     pub fn stats(&self) -> RuntimeStats {

@@ -1,9 +1,9 @@
 //! Per-lane GPU execution state: initialization with prefix cache restore, chunked prefill,
 //! plain decode, N-gram speculative verify + GDN/KV rollback, grammar masking, and token commit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use infernix_core::cuda::{CudaContext, CudaStream};
 use infernix_text::grammar::GrammarSession;
@@ -15,10 +15,51 @@ use crate::prefix_index::{PrefixCacheIndex, SnapshotRef};
 use crate::sampling::sample_next_token;
 use crate::scheduler::{RequestSlotState, ScheduledRequest};
 use crate::speculative::{DraftCalibration, NgramProposer, verify_draft_chain};
-use crate::types::{GenerationRequest, GenerationResult, GenerationTokenEvent, RuntimeStats};
+use crate::types::{
+    GenerationRequest, GenerationResult, GenerationTokenEvent, RuntimeStats, ScoreResult,
+    SlotSnapshot,
+};
 
 pub type TokenCallback = Box<dyn FnMut(GenerationTokenEvent) + Send>;
 pub type CompletionTx = std::sync::mpsc::Sender<RuntimeResult<GenerationResult>>;
+pub type ScoreTx = std::sync::mpsc::Sender<RuntimeResult<ScoreResult>>;
+pub type LogitsTx = std::sync::mpsc::Sender<RuntimeResult<Vec<f32>>>;
+
+pub struct QueuedGeneration {
+    pub id: u64,
+    pub admission_bypasses: u32,
+    pub req: GenerationRequest,
+    pub cancelled: Arc<AtomicBool>,
+    pub on_token: Option<TokenCallback>,
+    pub done_tx: CompletionTx,
+}
+
+pub struct ScoreJob {
+    pub tokens: Vec<i32>,
+    pub first_target: usize,
+    pub apply_ablate: bool,
+    pub done_tx: ScoreTx,
+}
+
+pub struct LogitsJob {
+    pub tokens: Vec<i32>,
+    pub apply_ablate: bool,
+    pub done_tx: LogitsTx,
+}
+
+pub struct WorkerQueue {
+    pub stopping: bool,
+    pub fresh: VecDeque<QueuedGeneration>,
+    pub score_jobs: VecDeque<ScoreJob>,
+    pub logits_jobs: VecDeque<LogitsJob>,
+}
+
+pub struct WorkerShared {
+    pub queue: Mutex<WorkerQueue>,
+    pub cv: Condvar,
+    pub stats: Mutex<RuntimeStats>,
+    pub slots_snapshot: Mutex<Vec<SlotSnapshot>>,
+}
 
 pub struct ActiveLane {
     pub sched: ScheduledRequest,

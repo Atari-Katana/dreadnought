@@ -8,6 +8,12 @@ members = [
     "crates/infernix-media",
     "crates/infernix-models",
     "crates/infernix-runtime",
+    "crates/infernix-product",
+    "crates/infernix-serving",
+    "apps/infernix",
+    "apps/infernix-serve",
+    "apps/infernix-perplexity",
+    "apps/infernix-certify",
 ]
 
 [workspace.package]
@@ -30,9 +36,13 @@ infernix-text = { path = "crates/infernix-text" }
 infernix-media = { path = "crates/infernix-media" }
 infernix-models = { path = "crates/infernix-models" }
 infernix-runtime = { path = "crates/infernix-runtime" }
+infernix-product = { path = "crates/infernix-product" }
+infernix-serving = { path = "crates/infernix-serving" }
 
+axum = "0.8"
 base64 = "0.22"
 fancy-regex = "0.14"
+futures-core = "0.3"
 half = "2.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 libc = "0.2"
@@ -43,5 +53,8 @@ regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "signal", "time", "io-util"] }
+tokio-stream = "0.1"
+toml = "0.8"
 unicode-normalization = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

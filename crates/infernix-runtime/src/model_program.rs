@@ -342,4 +342,24 @@ impl LoadedModel {
             scored_tokens: scored,
         })
     }
+
+    /// Evaluates one prefill pass on `tokens` and returns only the final `[vocab_size]` FP32 logits.
+    pub fn last_token_logits(
+        &self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        tokens: &[i32],
+        apply_ablate: bool,
+        max_ctx: usize,
+    ) -> RuntimeResult<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(RuntimeError::InvalidOptions(
+                "next_token_logits requires >= 1 token".into(),
+            ));
+        }
+        let mut st = self.new_state(ctx, max_ctx.max(tokens.len()))?;
+        let vocab = self.vocab_size();
+        let all = self.forward(ctx, stream, &mut st, tokens, apply_ablate)?;
+        Ok(all[all.len() - vocab..].to_vec())
+    }
 }

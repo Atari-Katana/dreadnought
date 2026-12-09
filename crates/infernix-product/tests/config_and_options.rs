@@ -1,0 +1,104 @@
+//! Integration tests for TOML config precedence, secret redaction, CLI/Serve parsers, and formatting.
+
+use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use infernix_core::kv_format::KvCacheStorage;
+use infernix_product::cli_options::parse_cli_options;
+use infernix_product::config_file::{describe_config, redact_option_values};
+use infernix_product::logging::{
+    colourize, format_pretty_bytes, format_pretty_duration, format_pretty_percent,
+    format_pretty_rate,
+};
+use infernix_product::serve_options::parse_serve_options;
+use infernix_runtime::types::{KvCapacityMode, LogitsDtype};
+
+#[test]
+fn toml_config_table_scoping_and_cli_override_precedence() {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("infernix_prod_{ns}"));
+    fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("config.toml");
+    fs::write(
+        &cfg,
+        r#"
+model = "/models/default.infernix"
+kv_dtype = "fp8"
+fast_path = ["prompt-pv8", "batched-decode"]
+
+[cli]
+max_new = 256
+greedy = true
+
+[serve]
+port = 9090
+max_concurrency = 4
+api_key = "secret-key"
+"#,
+    )
+    .unwrap();
+
+    // CLI parses [cli], skips [serve], and overrides --max-new cleanly.
+    let cli_args = vec![
+        "infernix".into(),
+        "--config".into(),
+        cfg.to_string_lossy().into_owned(),
+        "--max-new".into(),
+        "64".into(),
+        "--logits-dtype".into(),
+        "bf16".into(),
+    ];
+    let cli = parse_cli_options(&cli_args).unwrap();
+    assert_eq!(
+        cli.artifact_path.to_string_lossy(),
+        "/models/default.infernix"
+    );
+    assert_eq!(cli.max_new, 64);
+    assert!(cli.greedy);
+    assert_eq!(cli.kv_cache, KvCacheStorage::Fp8E4M3Row256);
+    assert_eq!(cli.logits_dtype, LogitsDtype::Bf16);
+    assert_eq!(cli.fast_paths.len(), 2);
+
+    // Serve parses [serve], skips [cli], and supports --kv-capacity auto & positional model override.
+    let serve_args = vec![
+        "infernix-serve".into(),
+        "/models/override.infernix".into(),
+        "--config".into(),
+        cfg.to_string_lossy().into_owned(),
+        "--kv-capacity".into(),
+        "auto".into(),
+    ];
+    let srv = parse_serve_options(&serve_args).unwrap();
+    assert_eq!(
+        srv.artifact_path.to_string_lossy(),
+        "/models/override.infernix"
+    );
+    assert_eq!(srv.port, 9090);
+    assert_eq!(srv.max_concurrency, 4);
+    assert_eq!(srv.api_key, "secret-key");
+    assert_eq!(srv.kv_capacity.mode, KvCapacityMode::Automatic);
+
+    // Redaction & describe_config formatting.
+    let redacted = redact_option_values(srv.config_arguments.clone(), &["--api-key"]);
+    let desc = describe_config("config.toml", &redacted);
+    assert!(desc.contains("<redacted>"));
+    assert!(!desc.contains("secret-key"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pretty_formatters_and_ansi_colors() {
+    assert_eq!(format_pretty_bytes(512), "512 B");
+    assert_eq!(format_pretty_bytes(2 << 20), "2.00 MiB");
+    assert_eq!(format_pretty_bytes(3 << 30), "3.00 GiB");
+    assert_eq!(format_pretty_duration(0.025), "25.0 ms");
+    assert_eq!(format_pretty_duration(2.5), "2.50 s");
+    assert_eq!(format_pretty_rate(123.45, "tok"), "123.5 tok/s");
+    assert_eq!(format_pretty_percent(0.875), "87.5%");
+    assert_eq!(colourize("ok", "status", false), "ok");
+    assert!(colourize("ok", "status", true).starts_with("\x1b[38;5;"));
+}
