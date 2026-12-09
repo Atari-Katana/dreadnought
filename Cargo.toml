@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/infernix-core",
     "crates/infernix-artifact",
+    "crates/infernix-ops",
 ]
 
 [workspace.package]
@@ -20,6 +21,7 @@ all = "warn"
 [workspace.dependencies]
 infernix-core = { path = "crates/infernix-core" }
 infernix-artifact = { path = "crates/infernix-artifact" }
+infernix-ops = { path = "crates/infernix-ops" }
 
 half = "2.4"
 libc = "0.2"

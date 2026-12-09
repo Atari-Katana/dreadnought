@@ -212,6 +212,9 @@ impl PinnedHostBuffer {
         let mut raw: *mut c_void = ptr::null_mut();
         let rc = unsafe { (drv.cu_mem_alloc_host)(&mut raw, bytes) };
         drv.check(rc, "cuMemAllocHost_v2")?;
+        // Zero-initialize so safe `as_slice()` never observes uninitialized host memory.
+        // SAFETY: `cuMemAllocHost_v2` returned a valid host allocation of `bytes`.
+        unsafe { ptr::write_bytes(raw.cast::<u8>(), 0, bytes) };
         Ok(Self {
             ptr: raw.cast::<u8>(),
             bytes,

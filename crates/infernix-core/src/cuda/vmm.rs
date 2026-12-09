@@ -95,25 +95,12 @@ impl VmmArena {
                 self.reserved_bytes
             )));
         }
-        let current = self.backed_bytes();
+        let mut current = self.backed_bytes();
         if aligned <= current {
             return Ok(());
         }
-        let delta = aligned - current;
         let drv = CudaDriver::global()?;
         let prop = device_alloc_prop(self.ordinal);
-        let mut handle: CUmemGenericAllocationHandle = 0;
-        let rc = unsafe { (drv.cu_mem_create)(&mut handle, delta, &prop, 0) };
-        drv.check(rc, "cuMemCreate")?;
-
-        let va = self.base_va + current as u64;
-        if let Err(err) = drv.check(
-            unsafe { (drv.cu_mem_map)(va, delta, 0, handle, 0) },
-            "cuMemMap",
-        ) {
-            unsafe { (drv.cu_mem_release)(handle) };
-            return Err(err);
-        }
         let access = CUmemAccessDesc {
             location: CUmemLocation {
                 type_: CU_MEM_LOCATION_TYPE_DEVICE,
@@ -121,17 +108,33 @@ impl VmmArena {
             },
             flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
         };
-        if let Err(err) = drv.check(
-            unsafe { (drv.cu_mem_set_access)(va, delta, &access, 1) },
-            "cuMemSetAccess",
-        ) {
-            unsafe {
-                (drv.cu_mem_unmap)(va, delta);
-                (drv.cu_mem_release)(handle);
+        let chunk = self.granularity;
+        while current < aligned {
+            let mut handle: CUmemGenericAllocationHandle = 0;
+            let rc = unsafe { (drv.cu_mem_create)(&mut handle, chunk, &prop, 0) };
+            drv.check(rc, "cuMemCreate")?;
+
+            let va = self.base_va + current as u64;
+            if let Err(err) = drv.check(
+                unsafe { (drv.cu_mem_map)(va, chunk, 0, handle, 0) },
+                "cuMemMap",
+            ) {
+                unsafe { (drv.cu_mem_release)(handle) };
+                return Err(err);
             }
-            return Err(err);
+            if let Err(err) = drv.check(
+                unsafe { (drv.cu_mem_set_access)(va, chunk, &access, 1) },
+                "cuMemSetAccess",
+            ) {
+                unsafe {
+                    (drv.cu_mem_unmap)(va, chunk);
+                    (drv.cu_mem_release)(handle);
+                }
+                return Err(err);
+            }
+            self.mapped_chunks.push((chunk, handle));
+            current += chunk;
         }
-        self.mapped_chunks.push((delta, handle));
         Ok(())
     }
 

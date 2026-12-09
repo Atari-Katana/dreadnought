@@ -79,44 +79,50 @@ impl Drop for AlignedBuffer {
 /// opens buffered read-only `O_RDONLY` and preserves identical positional semantics.
 pub struct ReadOnlyFile {
     file: File,
-    direct_enabled: bool,
+    direct_file: Option<File>,
     size_bytes: u64,
 }
 
 impl ReadOnlyFile {
-    /// Opens `path` attempting `O_RDONLY | O_CLOEXEC | O_DIRECT`, falling back only when
-    /// the filesystem returns `EINVAL` or `EOPNOTSUPP`.
+    /// Opens `path` with a buffered descriptor (`O_RDONLY | O_CLOEXEC`) for arbitrary positional
+    /// reads (`read_exact_at`) plus an optional `O_DIRECT` descriptor for 4 KiB-aligned `read_direct`
+    /// reads (falling back only when the filesystem refuses `O_DIRECT` with `EINVAL` or `EOPNOTSUPP`).
     pub fn open(path: &Path) -> CoreResult<Self> {
         let c_path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| CoreError::InvalidArgument("path contains interior NUL".to_string()))?;
 
-        let mut direct_enabled = true;
-        // SAFETY: valid C string path and valid flags.
-        let mut fd = unsafe {
+        // SAFETY: valid C string path and valid read-only flags.
+        let buf_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if buf_fd < 0 {
+            return Err(CoreError::Io(io::Error::last_os_error()));
+        }
+        // SAFETY: `buf_fd` was just opened exclusively and owned here.
+        let file = unsafe { File::from_raw_fd(buf_fd) };
+        let meta = file.metadata()?;
+
+        // SAFETY: valid C string path and valid `O_DIRECT` flags.
+        let direct_fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
                 libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECT,
             )
         };
-        if fd < 0 {
+        let direct_file = if direct_fd >= 0 {
+            // SAFETY: `direct_fd` was just opened exclusively and owned here.
+            Some(unsafe { File::from_raw_fd(direct_fd) })
+        } else {
             let err = io::Error::last_os_error();
             let raw = err.raw_os_error().unwrap_or(0);
             if raw == libc::EINVAL || raw == libc::EOPNOTSUPP {
-                direct_enabled = false;
-                // SAFETY: fallback open without `O_DIRECT`.
-                fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                None
+            } else {
+                return Err(CoreError::Io(err));
             }
-        }
-        if fd < 0 {
-            return Err(CoreError::Io(io::Error::last_os_error()));
-        }
+        };
 
-        // SAFETY: `fd` was just opened exclusively and owned here.
-        let file = unsafe { File::from_raw_fd(fd) };
-        let meta = file.metadata()?;
         Ok(Self {
             file,
-            direct_enabled,
+            direct_file,
             size_bytes: meta.len(),
         })
     }
@@ -126,7 +132,7 @@ impl ReadOnlyFile {
     }
 
     pub fn direct_enabled(&self) -> bool {
-        self.direct_enabled
+        self.direct_file.is_some()
     }
 
     /// Positional read at `offset` filling up to `dst.len()` bytes (loops on `EINTR`/short reads until EOF).
@@ -147,7 +153,8 @@ impl ReadOnlyFile {
                 dst.len()
             )));
         }
-        pread_all(self.file.as_raw_fd(), offset, dst.as_mut_slice())
+        let target = self.direct_file.as_ref().unwrap_or(&self.file);
+        pread_all(target.as_raw_fd(), offset, dst.as_mut_slice())
     }
 }
 

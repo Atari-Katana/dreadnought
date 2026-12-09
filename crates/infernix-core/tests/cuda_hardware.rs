@@ -214,7 +214,11 @@ extern "C" __global__ void fill_u32(unsigned int* ptr, unsigned int val, int n) 
     assert_eq!(vmm.base_ptr(), stable_va);
     assert_eq!(vmm.backed_bytes(), gran * 3);
 
-    // Lower VA chunk remains intact while upper chunks are unmapped!
+    // Shrink by single-granule steps verifying intermediate exact granule state.
+    vmm.shrink_to(gran * 2).expect("shrink to 2 granules");
+    assert_eq!(vmm.base_ptr(), stable_va);
+    assert_eq!(vmm.backed_bytes(), gran * 2);
+
     vmm.shrink_to(gran).expect("shrink back to 1 granule");
     assert_eq!(vmm.base_ptr(), stable_va);
     assert_eq!(vmm.backed_bytes(), gran);

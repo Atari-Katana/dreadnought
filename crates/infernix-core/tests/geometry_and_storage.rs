@@ -217,4 +217,24 @@ fn dtype_tensor_content_hash_and_direct_io() {
     assert_eq!(ro.read_direct(0, &mut ro_buf).unwrap(), 4096);
     assert_eq!(ro_buf.as_slice(), wbuf.as_slice());
     let _ = fs::remove_dir_all(&dir);
+
+    // Real workspace filesystem (non-tmpfs) test for simultaneous unaligned pread + O_DIRECT
+    let disk_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target")
+        .join(format!("tmp_direct_io_test_{stamp}"));
+    fs::create_dir_all(&disk_dir).unwrap();
+    let disk_file = disk_dir.join("real_disk.bin");
+    fs::write(&disk_file, wbuf.as_slice()).unwrap();
+    let ro_disk = ReadOnlyFile::open(&disk_file).unwrap();
+    let mut unaligned = [0u8; 32];
+    assert_eq!(ro_disk.read_exact_at(7, &mut unaligned).unwrap(), 32);
+    assert_eq!(&unaligned, &wbuf.as_slice()[7..39]);
+    let mut aligned = AlignedBuffer::zeroed(4096).unwrap();
+    assert_eq!(ro_disk.read_direct(0, &mut aligned).unwrap(), 4096);
+    assert_eq!(aligned.as_slice(), wbuf.as_slice());
+    let _ = fs::remove_dir_all(&disk_dir);
 }
