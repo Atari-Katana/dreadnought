@@ -234,6 +234,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "infernix-models"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "infernix-artifact",
+ "infernix-core",
+ "infernix-media",
+ "infernix-ops",
+ "infernix-text",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "infernix-ops"
 version = "0.1.0"
 dependencies = [

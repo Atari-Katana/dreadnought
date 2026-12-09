@@ -150,3 +150,55 @@ pub fn paged_softmax_attention_bf16(
     }?;
     Ok(())
 }
+
+/// Evaluates unmasked bidirectional multi-head attention over contiguous `[n_tokens, n_heads, head_dim]` BF16 Q, K, V.
+#[allow(clippy::too_many_arguments)]
+pub fn bidirectional_softmax_attention_bf16(
+    cache: &KernelCache,
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    q: CUdeviceptr,
+    k: CUdeviceptr,
+    v: CUdeviceptr,
+    out: CUdeviceptr,
+    n_tokens: usize,
+    n_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> OpsResult<()> {
+    if n_tokens == 0 || n_heads == 0 || head_dim == 0 || head_dim > 256 {
+        return Err(OpsError::InvalidShape(format!(
+            "bidirectional_softmax_attention_bf16 invalid shape n={n_tokens} h={n_heads} d={head_dim}"
+        )));
+    }
+    let mut nt_u32 = n_tokens as u32;
+    let mut nh_u32 = n_heads as u32;
+    let mut hd_u32 = head_dim as u32;
+    let mut sc = scale;
+    let threads = n_tokens * n_heads * 32;
+
+    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let func = module.function("bidirectional_softmax_attention_bf16_kernel")?;
+    let (mut pq, mut pk, mut pv, mut po) = (q, k, v, out);
+    let mut params: [*mut c_void; 8] = [
+        (&mut pq as *mut CUdeviceptr).cast(),
+        (&mut pk as *mut CUdeviceptr).cast(),
+        (&mut pv as *mut CUdeviceptr).cast(),
+        (&mut po as *mut CUdeviceptr).cast(),
+        (&mut nt_u32 as *mut u32).cast(),
+        (&mut nh_u32 as *mut u32).cast(),
+        (&mut hd_u32 as *mut u32).cast(),
+        (&mut sc as *mut f32).cast(),
+    ];
+    // SAFETY: Valid `[n_tokens, n_heads, head_dim]` BF16 Q/K/V/out buffers on device.
+    unsafe {
+        func.launch(
+            [grid_1d(threads, BLOCK), 1, 1],
+            [BLOCK, 1, 1],
+            0,
+            stream,
+            &mut params,
+        )
+    }?;
+    Ok(())
+}

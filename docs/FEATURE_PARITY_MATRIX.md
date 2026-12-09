@@ -55,17 +55,17 @@
 | OPS-06 | Sparse MoE (resident Qwen3.5, resident Qwen4, offloaded GPU+CPU, Inkling 2 W4A4/MXFP8) | `src/ops/{sparse_moe,resident_moe,offloaded_sparse_moe,w4a4_sparse_moe}/` | Implemented | `moe_router_topk_f32` & `moe_weighted_combine_bf16` tested on `sm_120a`; fused expert bank GEMMs & CSF compression pending |
 | OPS-07 | GGML matrix & embedding Ops | `src/ops/ggml/` | Analyzed | |
 | OPS-08 | Speculative tree builder, candidate selector, MTP pack/round, DSpark, DSpine, sampling, constraints | `src/ops/{speculative_tree,candidate_selector,dspine,inkling2}/`, `launcher/{sampling,token_constraint,target_logprobs,top_logprobs}.cu` | Implemented | `apply_token_mask_f32`, `argmax_f32`, `sample_logits_f32` (T/top-k/top-p/min-p/seed) tested on `sm_120a`; speculative tree ops pending |
-| OPS-09 | Runtime adapters: `lora`, `lora_term_add`, `loop`, `direction_cut` | `src/ops/{lora,direction_cut}/`, `wrapper/loop.cpp`, `launcher/loop.cu` | Analyzed | |
+| OPS-09 | Runtime adapters: `lora`, `lora_term_add`, `loop`, `direction_cut` | `src/ops/{lora,direction_cut}/`, `wrapper/loop.cpp`, `launcher/loop.cu` | Tested | `infernix-ops::adapters` (`lora_add_bf16`, `direction_cut_bf16`, `tanh_softcap`, `slice_2d`, `scatter_2d`) + `infernix-models::weights_loader` (HF PEFT + loop scale); GPU FP64 oracle verified |
 | OPS-10 | Lossless route Ops & stochastic noise twin (`lossless_linear`, `lossless_attention`, `lossless_gated_delta_rule`, `lossless_flash`, `lossless_inkling2`) | `src/ops/lossless/` | Analyzed | Exact integer-grid / wide-accumulator arithmetic |
 
 ## 5. Model Architectures & Frontends (`src/models/`)
 
 | ID | Capability | Reference Source | Status | Notes |
 |---|---|---|---|---|
-| MOD-01 | `qwen3_5` (`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`) — Dense 27B, MoE 35B-A3B, Offloaded 122B-A10B | `src/models/qwen3_5/` | Analyzed | Text, Vision, MTP, DFlash, DFlash2, DSpine, LoRA, Loop, Ablate |
-| MOD-02 | `qwen4` (`Qwen4ExpForCausalLM`, `Qwen4MoeForCausalLM`) — Flash-Next (offloaded) & Qwen4-35B-A3B (resident/offloaded) | `src/models/qwen4/` | Analyzed | HC, PLE + `.ngram`, QSA, MTP, DFlash2, Loop, LoRA, Vision, Ablate |
-| MOD-03 | `inkling2` (`Inkling2LoopForCausalLM`) — 24 layers / 48 visits looped MoE | `src/models/inkling2/` | Analyzed | Block residuals, msg gates, rel-bias+sink attn, DSpark, DFlash2, Vision (img), LoRA, Ablate |
-| MOD-04 | `ablate` refusal-cut & per-user-turn dynamic gate subsystem | `src/models/ablate/` | Analyzed | Sticky per-conversation cut decision |
+| MOD-01 | `qwen3_5` (`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`) — Dense 27B, MoE 35B-A3B, Offloaded 122B-A10B | `src/models/qwen3_5/` | Tested | GPU FP64 oracle verified on synthetic v3 `.infernix` artifacts (Text GDN/FullAttn, Dense+MoE, LoRA, Loop, Ablate, VisionTower); speculative drafter loops & host/SSD offload orchestration await `infernix-runtime` |
+| MOD-02 | `qwen4` (`Qwen4ExpForCausalLM`, `Qwen4MoeForCausalLM`) — Flash-Next (offloaded) & Qwen4-35B-A3B (resident/offloaded) | `src/models/qwen4/` | Tested | GPU FP64 oracle verified on synthetic v3 `.infernix` artifacts (HC, PLE+NgramHash, GDN+Attn+MoE); QSA indexer kernel path & speculative/offload scheduling await `infernix-runtime` & real multi-GB checkpoints |
+| MOD-03 | `inkling2` (`Inkling2LoopForCausalLM`) — 24 layers / 48 visits looped MoE | `src/models/inkling2/` | Tested | GPU FP64 oracle verified on synthetic v3 `.infernix` artifacts (Block attn residuals, pass msg gates, sink+window attn, softcap); speculative runtime loops await `infernix-runtime` & real multi-GB checkpoints |
+| MOD-04 | `ablate` refusal-cut & per-user-turn dynamic gate subsystem | `src/models/ablate/` | Tested | `infernix-models::ablate` (gate scoring FP64, SplitMix64 `cut_extra`, sticky session LRU) + GPU `direction_cut_bf16` verified against CPU oracle |
 
 ## 6. Text & Media Processing (`src/text/`, `src/media/`, `src/product/media_acquire/`)
 

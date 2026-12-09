@@ -125,3 +125,69 @@ extern "C" __global__ void paged_softmax_attention_bf16_kernel(
         }
     }
 }
+
+extern "C" __global__ void bidirectional_softmax_attention_bf16_kernel(
+    const u16* __restrict__ q,
+    const u16* __restrict__ k,
+    const u16* __restrict__ v,
+    u16* __restrict__ out,
+    u32 n_tokens,
+    u32 n_heads,
+    u32 head_dim,
+    float scale
+) {
+    u32 warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    u32 lane = threadIdx.x & 31u;
+    u32 total_warps = n_tokens * n_heads;
+    if (warp_global >= total_warps) {
+        return;
+    }
+    u32 qt = warp_global / n_heads;
+    u32 qh = warp_global % n_heads;
+    u64 q_base = ((u64)qt * n_heads + qh) * head_dim;
+
+    float q_reg[8];
+    float out_reg[8];
+    #pragma unroll
+    for (u32 i = 0u; i < 8u; ++i) {
+        u32 d = lane + i * 32u;
+        q_reg[i] = (d < head_dim) ? bf16_to_f32(q[q_base + d]) : 0.0f;
+        out_reg[i] = 0.0f;
+    }
+
+    float m_val = INFERNIX_NEG_INF;
+    float l_val = 0.0f;
+    for (u32 j = 0u; j < n_tokens; ++j) {
+        u64 kv_base = ((u64)j * n_heads + qh) * head_dim;
+        float qk = 0.0f;
+        #pragma unroll
+        for (u32 i = 0u; i < 8u; ++i) {
+            u32 d = lane + i * 32u;
+            if (d < head_dim) {
+                qk += q_reg[i] * bf16_to_f32(k[kv_base + d]);
+            }
+        }
+        qk = warp_broadcast_f32(warp_reduce_sum(qk) * scale, 0);
+        float m_new = fmaxf(m_val, qk);
+        float alpha = (m_val == INFERNIX_NEG_INF) ? 0.0f : expf(m_val - m_new);
+        float beta = expf(qk - m_new);
+        l_val = l_val * alpha + beta;
+        m_val = m_new;
+        #pragma unroll
+        for (u32 i = 0u; i < 8u; ++i) {
+            u32 d = lane + i * 32u;
+            float vd = (d < head_dim) ? bf16_to_f32(v[kv_base + d]) : 0.0f;
+            out_reg[i] = out_reg[i] * alpha + beta * vd;
+        }
+    }
+
+    float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    u16* out_vec = out + q_base;
+    #pragma unroll
+    for (u32 i = 0u; i < 8u; ++i) {
+        u32 d = lane + i * 32u;
+        if (d < head_dim) {
+            out_vec[d] = f32_to_bf16_rn(out_reg[i] * inv_l);
+        }
+    }
+}

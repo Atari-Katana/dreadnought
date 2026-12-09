@@ -1,5 +1,6 @@
 //! Native Rust GPU operators executed via NVRTC `sm_120a` CUDA kernels.
 
+pub mod adapters;
 pub mod attention_kv;
 pub mod elementwise;
 pub mod error;
@@ -8,6 +9,7 @@ pub mod linear;
 pub mod linear_attention;
 pub mod moe_sampling;
 pub mod norm_rope;
+pub mod stream_mix;
 
 pub use error::{OpsError, OpsResult};
 pub use kernel_cache::KernelCache;
