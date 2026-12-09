@@ -1,0 +1,100 @@
+# Infernix Feature Parity Matrix
+
+**Reference Commit:** `262596f6ea86d4e6615c42d1262d658280340991`
+**Allowed Statuses:** `Not inspected` | `Analyzed` | `Architecture designed` | `Implemented` | `Tested` | `Verified against the original` | `Blocked by an identified external dependency`
+
+---
+
+## 1. Core CUDA, Memory, Storage & Tensor Primitives
+
+| ID | Capability | Reference Source | Status | Notes |
+|---|---|---|---|---|
+| CORE-01 | CUDA device discovery, context, streams, events, `DeviceMemoryExhausted` vs fatal error taxonomy | `src/core/device.cu/.h`, `cuda_diagnostics.h` | Analyzed | Verified Driver API 13.5 on RTX 5060 Ti |
+| CORE-02 | CUDA VMM (`cuMemCreate` / `cuMemAddressReserve` / `cuMemMap`) elastic arenas & evictable pools | `src/core/cuda_vmm.h`, `vmm_arena.cu`, `evictable_weight_pool.cu` | Analyzed | Used by elastic KV & expert frames |
+| CORE-03 | Linear GPU arena allocator & staging buffers | `src/core/arena.cu/.h`, `tma_descriptor_staging.cuh` | Analyzed | |
+| CORE-04 | CUDA Graph capture, update validation, paired Forward/Finish graphs | `src/core/decode_graph.cpp/.h`, `decode_graph_gate.cu` | Analyzed | |
+| CORE-05 | Programmatic Dependent Launch (PDL) & skew debug mode | `src/core/pdl.cuh`, `pdl_skew.cpp` | Analyzed | Includes pre-wait read safety check |
+| CORE-06 | Pinned host memory, `HostContextArena`, `HostKvArena`, CPU topology & worker pools | `src/core/host_memory*.cpp`, `host_worker_pool.cpp`, `cpu_topology.cpp` | Analyzed | |
+| CORE-07 | Direct unbuffered I/O (`O_DIRECT` / Win32) read queue & scratch file | `src/core/read_only_file_*.cpp`, `direct_read_queue.cpp`, `direct_scratch_file.cpp` | Analyzed | 4 KiB-aligned async/queued I/O |
+| CORE-08 | VRAM budget & OS telemetry (NVML/CUDA mem info, DXGI/DXCore, PCIe link probe) | `src/core/vram_budget.cpp`, `gpu_telemetry.cpp`, `link_probe.cu`, `dxcore_adapter.cpp` | Analyzed | |
+| CORE-09 | `DType`, `Tensor`, `Layout`, `Weight`, `WeightView`, `xxh3_64` content hashing | `src/core/dtype.*`, `tensor.*`, `layout.*`, `weight.h`, `weight_view.*`, `content_hash.*` | Analyzed | |
+| CORE-10 | Paged KV container (`P=64`), cyclic KV cache, linear attention state, GDN replay records, block/batch copy | `src/core/paged_kv_*.cpp/.h`, `cyclic_kv_cache.*`, `linear_attention_state.*`, `gdn_replay_records.*`, `block_copy.cu`, `copy_batch.cpp` | Analyzed | |
+
+## 2. Artifact Container v3 & Adapters
+
+| ID | Capability | Reference Source | Status | Notes |
+|---|---|---|---|---|
+| ART-01 | v3 binary framing (`NINFER\0\x03`, `NINPRT\0\x03`), 32 GB sharding, logical payload range reads | `src/artifact/framing.h`, `reader.cpp`, `file_io.cpp` | Analyzed | Supports `.infernix` and `.ninfer` |
+| ART-02 | Strict JSON directory parser (`components`, `objects`, `bindings`, `uses`, `files`, `metadata`, `provenance`) | `src/artifact/schema.cpp`, `binder.cpp` | Analyzed | Companion & standalone artifact support |
+| ART-03 | Format & layout registry (26 persistent formats, 14 persistent layouts + `raw_bytes_v1`) | `src/artifact/formats.cpp`, `layouts.cpp` | Analyzed | Exact byte-size and alignment validation |
+| ART-04 | Object deduplicated materializer & view builder | `src/artifact/materializer.cpp`, `views.cpp` | Analyzed | Skips disabled components |
+| ART-05 | Safetensors reader & PEFT LoRA adapter parser (`adapter_config.json` + `adapter_model.safetensors`) | `src/artifact/safetensors.cpp`, `peft_lora.cpp` | Analyzed | Supports rsLoRA & rank <= 128 |
+| ART-06 | Ablation sidecar v3 (`ablate-direction-v3` `.safetensors`, per-layer alphas, optional gate) | `src/artifact/ablate_sidecar.cpp` | Analyzed | |
+
+## 3. Numerical Formats & KV Codecs
+
+| ID | Capability | Reference Source | Status | Notes |
+|---|---|---|---|---|
+| FMT-01 | Direct scalar formats (`bf16`, `fp32`, `int32`) | `src/artifact/formats.cpp`, `docs/maintainer/tensor-formats.md` | Analyzed | |
+| FMT-02 | Row-split grouped int formats (`q2_g64_fp16`, `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16`) | `src/core/weight.h`, `row_split_k128_v1` | Analyzed | Base + high-bit + FP16 scale planes |
+| FMT-03 | NVFP4 (`nvfp4`, `nvfp4_mul`) in `block_scale_k16_m128x4_v1`, `nvfp4_rg16_v1`, `nvfp4_expert_rg16_v1` | `src/core/weight.h`, `docs/maintainer/storage-layouts.md` | Analyzed | E2M1 + E4M3FN scales + FP32 div/mul |
+| FMT-04 | Scaled FP8 (`fp8_e4m3fn_row_bf16`, `fp8_e4m3fn_row_f32`, `fp8_e4m3fn_b128`, `fp8_e4m3fn_g32_e8m0` MXFP8) | `src/core/weight.h`, `row_scale_v1`, `g32_scale_rows16_v1`, `fp8_expert_b128_v1`, `mxfp8_expert_rg16_v1` | Analyzed | |
+| FMT-05 | 12 GGUF formats + `ggml_q8_0` (`ggml_rows_v1`, `ggml_tiles16_v1`, 3 expert bank layouts) | `src/core/ggml_format.h`, `src/ops/ggml/` | Analyzed | Exact GGUF block geometry |
+| FMT-06 | Load-time packed `bf16_p12` (`P12Rows`) & `q8_tiles16` (`Q8Tiles16`) | `src/models/bf16_packing.cpp`, `include/infernix/ops/bf16_p12.h`, `q8_g32.h` | Analyzed | |
+| FMT-07 | 8 KV cache storage profiles (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`) | `include/infernix/kv_format.h`, `src/ops/kv_cache/` | Analyzed | VQ2/K4V2 include Hadamard H256 + recent-768 window |
+
+## 4. Mathematical Operations (`src/ops/`)
+
+| ID | Capability | Reference Source | Status | Notes |
+|---|---|---|---|---|
+| OPS-01 | Elementwise, norm, RoPE, embedding, scalar, cast, scatter, rows, position, state_codec | `src/ops/{wrapper,launcher,kernel,rmsnorm_rope,rows}/` | Analyzed | |
+| OPS-02 | Dense linear, `linear_add`, `linear_pair`, `linear_swiglu`, `linear_topk`, `projection_fp32`, `rg16_linear`, `screened_head` | `src/ops/linear*/`, `projection_fp32/`, `screened_head/` | Analyzed | Includes SM120 non-RDC `setmaxnreg` kernels |
+| OPS-03 | Fused mixer projections (`attn_input_proj`, `gdn_input_proj`, `gdn_gating_proj`, `hyper_connection`, `ple`) | `src/ops/attn_input_proj/`, `gdn_*/`, `hyper_connection/`, `ple/` | Analyzed | |
+| OPS-04 | Softmax attention, sliding-window relative-bias+sink attention, QSA indexer & sparse attention, KV append/materialize | `src/ops/softmax_attention/`, `qsa/`, `kv_cache/`, `context_kv_materialize/` | Analyzed | Includes ragged/masked prep & tree masks |
+| OPS-05 | Gated DeltaNet, Kimi Delta Attention, causal conv1d SiLU, dynamic grouped conv, GDN replay/TreeWY | `src/ops/linear_attention/`, `dynamic_grouped_conv/`, `launcher/causal_conv1d.cu` | Analyzed | Chunked prefill + decode + tree walk/closed-form |
+| OPS-06 | Sparse MoE (resident Qwen3.5, resident Qwen4, offloaded GPU+CPU, Inkling 2 W4A4/MXFP8) | `src/ops/{sparse_moe,resident_moe,offloaded_sparse_moe,w4a4_sparse_moe}/` | Analyzed | Includes CSF scale compression |
+| OPS-07 | GGML matrix & embedding Ops | `src/ops/ggml/` | Analyzed | |
+| OPS-08 | Speculative tree builder, candidate selector, MTP pack/round, DSpark, DSpine, sampling, constraints | `src/ops/{speculative_tree,candidate_selector,dspine,inkling2}/`, `launcher/{sampling,token_constraint,target_logprobs,top_logprobs}.cu` | Analyzed | Gumbel-max, rejection, UniVer, top-k/p/min-p |
+| OPS-09 | Runtime adapters: `lora`, `lora_term_add`, `loop`, `direction_cut` | `src/ops/{lora,direction_cut}/`, `wrapper/loop.cpp`, `launcher/loop.cu` | Analyzed | |
+| OPS-10 | Lossless route Ops & stochastic noise twin (`lossless_linear`, `lossless_attention`, `lossless_gated_delta_rule`, `lossless_flash`, `lossless_inkling2`) | `src/ops/lossless/` | Analyzed | Exact integer-grid / wide-accumulator arithmetic |
+
+## 5. Model Architectures & Frontends (`src/models/`)
+
+| ID | Capability | Reference Source | Status | Notes |
+|---|---|---|---|---|
+| MOD-01 | `qwen3_5` (`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`) — Dense 27B, MoE 35B-A3B, Offloaded 122B-A10B | `src/models/qwen3_5/` | Analyzed | Text, Vision, MTP, DFlash, DFlash2, DSpine, LoRA, Loop, Ablate |
+| MOD-02 | `qwen4` (`Qwen4ExpForCausalLM`, `Qwen4MoeForCausalLM`) — Flash-Next (offloaded) & Qwen4-35B-A3B (resident/offloaded) | `src/models/qwen4/` | Analyzed | HC, PLE + `.ngram`, QSA, MTP, DFlash2, Loop, LoRA, Vision, Ablate |
+| MOD-03 | `inkling2` (`Inkling2LoopForCausalLM`) — 24 layers / 48 visits looped MoE | `src/models/inkling2/` | Analyzed | Block residuals, msg gates, rel-bias+sink attn, DSpark, DFlash2, Vision (img), LoRA, Ablate |
+| MOD-04 | `ablate` refusal-cut & per-user-turn dynamic gate subsystem | `src/models/ablate/` | Analyzed | Sticky per-conversation cut decision |
+
+## 6. Text & Media Processing (`src/text/`, `src/media/`, `src/product/media_acquire/`)
+
+| ID | Capability | Reference Source | Status | Notes |
+|---|---|---|---|---|
+| TXT-01 | BPE Tokenizers (`Qwen`, `Qwen4` tiktoken `ignore_merges`, `Inkling` o200k-style) + Unicode NFC | `src/text/tokenizer.cpp`, `unicode.cpp` | Analyzed | |
+| TXT-02 | Jinja2 chat template engine with literal spans & source-coordinate tracking | `src/text/jinja.cpp`, `third_party/llama-jinja` | Analyzed | Role lowering (`developer`/`late_system`) |
+| TXT-03 | Constrained grammar engine (GBNF, Regex, JSON Object, JSON Schema, Choice, Tool Call grammars) | `src/text/grammar.cpp`, `json_schema.cpp`, `schema_composition.cpp`, `third_party/xgrammar` | Analyzed | Shared per-vocab compiled grammar cache |
+| MED-01 | Image/video decoding & resizing (JPEG, PNG, FFmpeg, Pillow resize) & single-flight cache | `src/media/decode/`, `src/product/media_acquire/` | Analyzed | Local path, HTTP(S), base64 data URI |
+| MED-02 | PDF rasterization via PDFium | `src/media/pdf/` | Analyzed | Optional external `pdfium` shared library |
+
+## 7. Runtime, Scheduling, Prefix Cache & Speculation (`src/runtime/`)
+
+| ID | Capability | Reference Source | Status | Notes |
+|---|---|---|---|---|
+| RUN-01 | Public `Engine`, `EngineHost` (`HostSlotPool`, `ModelShelf`, CPU rate cache), `Engine::plan()`, `CausalScoreCore` | `src/runtime/engine/` | Analyzed | |
+| RUN-02 | Bounded FIFO scheduler (1–8 lanes), finite bypass, `/v1/decide` priority + reserved lanes, prefill groups, 30s service turns, preemption + Replay | `src/runtime/engine/engine_core.h`, `scheduler.h` | Analyzed | |
+| RUN-03 | Hybrid prefix cache (`PrefixIndex`, `TapPlanner`, `CacheCostModel`, Host GDSF + dead-KV, queue/tool holds, `next_turn_prefill`, persistent file, SSD tier) | `src/runtime/prefix_cache/` | Analyzed | |
+| RUN-04 | Offloaded expert cache controller (`ExpertCache`, `HostExpertTier`, `MultMissController`, `RoutePredictor`, `RamMonitor`, `VramMonitor`, expert stripe) | `src/runtime/expert_offload/` | Analyzed | |
+| RUN-05 | Speculative controllers (auto drafter selection, `adaptive-mtp`, `adaptive-dflash`, `TreeWidthController`, n-gram archive/session, 47 `FastPath` flags) | `src/runtime/speculative/`, `include/infernix/types.h` | Analyzed | |
+
+## 8. Serving, CLI, Launcher, Tools, Evaluation & Tests
+
+| ID | Capability | Reference Source | Status | Notes |
+|---|---|---|---|---|
+| SRV-01 | OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses*` + store + WS 426), Anthropic Messages (`/v1/messages*` + tool search) | `src/serve/openai_*`, `anthropic_*`, `http_server.cpp` | Analyzed | Includes `/v1/v1/...` alias, SSE, tool rounds, tool-loop guard, citations |
+| SRV-02 | Infernix & ops routes (`/v1/decide`, `/v1/score`, `/v1/models*`, `/health`, `/metrics`, `/monitor`, `/slots`) | `src/serve/decide*`, `score*`, `metrics*`, `http_server.cpp` | Analyzed | Prometheus + JSON telemetry |
+| CLI-01 | `infernix` CLI, TOML config (`[serve]`/`[cli]`), precedence, logging, live stats | `apps/cli/`, `src/product/` | Analyzed | Exact option parity |
+| CLI-02 | `infernix-perplexity` & `infernix-certify` executables | `apps/perplexity/`, `apps/certify/` | Analyzed | IQS-2 arms & corpus evaluation |
+| LCH-01 | `infernix-launcher` supervisor, HTTP proxy, model switcher, HF downloader, library scanner, watchdog, API keys, routing, usage/chat/ablation/update | `src/launcher/`, `apps/launcher/main.cpp` | Analyzed | Separate process supervising `infernix-serve` |
+| LCH-02 | Embedded React 19 / TypeScript / Vite / Tailwind WebUI | `apps/launcher/web/` | Analyzed | 10 pages + components + single-file pack |
+| TLS-01 | Conversion, artifact inspection, ablation, benchmark, quality/IQS-2, CUDA stack/PDL verification tools | `tools/`, `bench/`, `eval/` | Analyzed | Native Rust equivalents + isolated Python helpers where transitional |
