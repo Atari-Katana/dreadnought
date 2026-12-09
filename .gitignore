@@ -2,17 +2,25 @@
 /target/
 **/*.rs.bk
 *.pdb
+*.tmp
 
 # Runtime state, databases, and sockets
 .dreadnought-state/
+.infernix-state/
 *.redb
 *.sock
 
-# Local model weights
+# Local model weights and artifacts
 *.gguf
 *.safetensors
+*.infernix
+*.ninfer
+*.ngram
+*.expert-state
 
 # OS / editor artifacts
 .DS_Store
 *~
 *.swp
+__pycache__/
+*.pyc

@@ -1,0 +1,16 @@
+[package]
+name = "infernix-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+half = { workspace = true }
+libc = { workspace = true }
+libloading = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+xxhash-rust = { workspace = true }

@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/infernix-core",
+    "crates/infernix-artifact",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Infernix Rust Contributors"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[workspace.dependencies]
+infernix-core = { path = "crates/infernix-core" }
+infernix-artifact = { path = "crates/infernix-artifact" }
+
+half = "2.4"
+libc = "0.2"
+libloading = "0.8"
+parking_lot = "0.12"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+thiserror = "2.0"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }

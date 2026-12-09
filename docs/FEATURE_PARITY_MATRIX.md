@@ -9,39 +9,39 @@
 
 | ID | Capability | Reference Source | Status | Notes |
 |---|---|---|---|---|
-| CORE-01 | CUDA device discovery, context, streams, events, `DeviceMemoryExhausted` vs fatal error taxonomy | `src/core/device.cu/.h`, `cuda_diagnostics.h` | Analyzed | Verified Driver API 13.5 on RTX 5060 Ti |
-| CORE-02 | CUDA VMM (`cuMemCreate` / `cuMemAddressReserve` / `cuMemMap`) elastic arenas & evictable pools | `src/core/cuda_vmm.h`, `vmm_arena.cu`, `evictable_weight_pool.cu` | Analyzed | Used by elastic KV & expert frames |
-| CORE-03 | Linear GPU arena allocator & staging buffers | `src/core/arena.cu/.h`, `tma_descriptor_staging.cuh` | Analyzed | |
-| CORE-04 | CUDA Graph capture, update validation, paired Forward/Finish graphs | `src/core/decode_graph.cpp/.h`, `decode_graph_gate.cu` | Analyzed | |
+| CORE-01 | CUDA device discovery, context, streams, events, `DeviceMemoryExhausted` vs fatal error taxonomy | `src/core/device.cu/.h`, `cuda_diagnostics.h` | Tested | Real RTX 5060 Ti `sm_120`, H2D/D2D/D2H, NVRTC `sm_120a` verified |
+| CORE-02 | CUDA VMM (`cuMemCreate` / `cuMemAddressReserve` / `cuMemMap`) elastic arenas & evictable pools | `src/core/cuda_vmm.h`, `vmm_arena.cu`, `evictable_weight_pool.cu` | Implemented | `VmmArena` elastic grow/shrink + GPU execution tested; `EvictableWeightPool` pending runtime |
+| CORE-03 | Linear GPU arena allocator & staging buffers | `src/core/arena.cu/.h`, `tma_descriptor_staging.cuh` | Implemented | `DeviceArena` & `PinnedHostBuffer` tested; TMA descriptor staging pending ops |
+| CORE-04 | CUDA Graph capture, update validation, paired Forward/Finish graphs | `src/core/decode_graph.cpp/.h`, `decode_graph_gate.cu` | Implemented | `CudaGraph` capture/instantiate/launch tested on GPU; paired graphs pending runtime |
 | CORE-05 | Programmatic Dependent Launch (PDL) & skew debug mode | `src/core/pdl.cuh`, `pdl_skew.cpp` | Analyzed | Includes pre-wait read safety check |
-| CORE-06 | Pinned host memory, `HostContextArena`, `HostKvArena`, CPU topology & worker pools | `src/core/host_memory*.cpp`, `host_worker_pool.cpp`, `cpu_topology.cpp` | Analyzed | |
-| CORE-07 | Direct unbuffered I/O (`O_DIRECT` / Win32) read queue & scratch file | `src/core/read_only_file_*.cpp`, `direct_read_queue.cpp`, `direct_scratch_file.cpp` | Analyzed | 4 KiB-aligned async/queued I/O |
-| CORE-08 | VRAM budget & OS telemetry (NVML/CUDA mem info, DXGI/DXCore, PCIe link probe) | `src/core/vram_budget.cpp`, `gpu_telemetry.cpp`, `link_probe.cu`, `dxcore_adapter.cpp` | Analyzed | |
-| CORE-09 | `DType`, `Tensor`, `Layout`, `Weight`, `WeightView`, `xxh3_64` content hashing | `src/core/dtype.*`, `tensor.*`, `layout.*`, `weight.h`, `weight_view.*`, `content_hash.*` | Analyzed | |
-| CORE-10 | Paged KV container (`P=64`), cyclic KV cache, linear attention state, GDN replay records, block/batch copy | `src/core/paged_kv_*.cpp/.h`, `cyclic_kv_cache.*`, `linear_attention_state.*`, `gdn_replay_records.*`, `block_copy.cu`, `copy_batch.cpp` | Analyzed | |
+| CORE-06 | Pinned host memory, `HostContextArena`, `HostKvArena`, CPU topology & worker pools | `src/core/host_memory*.cpp`, `host_worker_pool.cpp`, `cpu_topology.cpp` | Implemented | `PinnedHostBuffer`, `cpu_count`, `host_memory_snapshot` tested; arenas/pools pending runtime |
+| CORE-07 | Direct unbuffered I/O (`O_DIRECT` / Win32) read queue & scratch file | `src/core/read_only_file_*.cpp`, `direct_read_queue.cpp`, `direct_scratch_file.cpp` | Implemented | `ReadOnlyFile`, `DirectScratchFile`, `AlignedBuffer` tested; async read queue pending runtime |
+| CORE-08 | VRAM budget & OS telemetry (NVML/CUDA mem info, DXGI/DXCore, PCIe link probe) | `src/core/vram_budget.cpp`, `gpu_telemetry.cpp`, `link_probe.cu`, `dxcore_adapter.cpp` | Implemented | `query_vram_budget` & `spill_shortfall` tested; NVML & PCIe link probe pending |
+| CORE-09 | `DType`, `Tensor`, `Layout`, `Weight`, `WeightView`, `xxh64`/`xxh3_64` content hashing | `src/core/dtype.*`, `tensor.*`, `layout.*`, `weight.h`, `weight_view.*`, `content_hash.*` | Tested | `WeightGeometry` validated against `artifact-container.md §12.3` |
+| CORE-10 | Paged KV container (`P=64`), cyclic KV cache, linear attention state, GDN replay records, block/batch copy | `src/core/paged_kv_*.cpp/.h`, `cyclic_kv_cache.*`, `linear_attention_state.*`, `gdn_replay_records.*`, `block_copy.cu`, `copy_batch.cpp` | Implemented | `PagedKvPool` (`P=64` elastic) & 8 storage layouts tested; cyclic/GDN state & `block_copy` pending |
 
 ## 2. Artifact Container v3 & Adapters
 
 | ID | Capability | Reference Source | Status | Notes |
 |---|---|---|---|---|
-| ART-01 | v3 binary framing (`NINFER\0\x03`, `NINPRT\0\x03`), 32 GB sharding, logical payload range reads | `src/artifact/framing.h`, `reader.cpp`, `file_io.cpp` | Analyzed | Supports `.infernix` and `.ninfer` |
-| ART-02 | Strict JSON directory parser (`components`, `objects`, `bindings`, `uses`, `files`, `metadata`, `provenance`) | `src/artifact/schema.cpp`, `binder.cpp` | Analyzed | Companion & standalone artifact support |
-| ART-03 | Format & layout registry (26 persistent formats, 14 persistent layouts + `raw_bytes_v1`) | `src/artifact/formats.cpp`, `layouts.cpp` | Analyzed | Exact byte-size and alignment validation |
+| ART-01 | v3 binary framing (`NINFER\0\x03`, `NINPRT\0\x03`), 32 GB sharding, logical payload range reads | `src/artifact/framing.h`, `reader.cpp`, `file_io.cpp` | Tested | Single-file, sharded `ArtifactReader`/`ArtifactWriter` & v2/corrupt rejections tested |
+| ART-02 | Strict JSON directory parser (`components`, `objects`, `bindings`, `uses`, `files`, `metadata`, `provenance`) | `src/artifact/schema.cpp`, `binder.cpp` | Tested | Duplicate-key rejection & reference `artifact-v3-*.json` examples validated (`binder` pending model load) |
+| ART-03 | Format & layout registry (26 persistent formats, 14 persistent layouts + `raw_bytes_v1`) | `src/artifact/formats.cpp`, `layouts.cpp` | Tested | Exact byte-size and alignment validation via `describe_tensor` tested |
 | ART-04 | Object deduplicated materializer & view builder | `src/artifact/materializer.cpp`, `views.cpp` | Analyzed | Skips disabled components |
-| ART-05 | Safetensors reader & PEFT LoRA adapter parser (`adapter_config.json` + `adapter_model.safetensors`) | `src/artifact/safetensors.cpp`, `peft_lora.cpp` | Analyzed | Supports rsLoRA & rank <= 128 |
-| ART-06 | Ablation sidecar v3 (`ablate-direction-v3` `.safetensors`, per-layer alphas, optional gate) | `src/artifact/ablate_sidecar.cpp` | Analyzed | |
+| ART-05 | Safetensors reader & PEFT LoRA adapter parser (`adapter_config.json` + `adapter_model.safetensors`) | `src/artifact/safetensors.cpp`, `peft_lora.cpp` | Tested | Supports rsLoRA, `rank_pattern`/`alpha_pattern`, and strict feature refusals |
+| ART-06 | Ablation sidecar v3 (`ablate-direction-v3` `.safetensors`, per-layer alphas, optional gate) | `src/artifact/ablate_sidecar.cpp` | Tested | Unit-norm direction/gate checks & FP64 gate scoring tested |
 
 ## 3. Numerical Formats & KV Codecs
 
 | ID | Capability | Reference Source | Status | Notes |
 |---|---|---|---|---|
-| FMT-01 | Direct scalar formats (`bf16`, `fp32`, `int32`) | `src/artifact/formats.cpp`, `docs/maintainer/tensor-formats.md` | Analyzed | |
-| FMT-02 | Row-split grouped int formats (`q2_g64_fp16`, `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16`) | `src/core/weight.h`, `row_split_k128_v1` | Analyzed | Base + high-bit + FP16 scale planes |
-| FMT-03 | NVFP4 (`nvfp4`, `nvfp4_mul`) in `block_scale_k16_m128x4_v1`, `nvfp4_rg16_v1`, `nvfp4_expert_rg16_v1` | `src/core/weight.h`, `docs/maintainer/storage-layouts.md` | Analyzed | E2M1 + E4M3FN scales + FP32 div/mul |
-| FMT-04 | Scaled FP8 (`fp8_e4m3fn_row_bf16`, `fp8_e4m3fn_row_f32`, `fp8_e4m3fn_b128`, `fp8_e4m3fn_g32_e8m0` MXFP8) | `src/core/weight.h`, `row_scale_v1`, `g32_scale_rows16_v1`, `fp8_expert_b128_v1`, `mxfp8_expert_rg16_v1` | Analyzed | |
-| FMT-05 | 12 GGUF formats + `ggml_q8_0` (`ggml_rows_v1`, `ggml_tiles16_v1`, 3 expert bank layouts) | `src/core/ggml_format.h`, `src/ops/ggml/` | Analyzed | Exact GGUF block geometry |
-| FMT-06 | Load-time packed `bf16_p12` (`P12Rows`) & `q8_tiles16` (`Q8Tiles16`) | `src/models/bf16_packing.cpp`, `include/infernix/ops/bf16_p12.h`, `q8_g32.h` | Analyzed | |
-| FMT-07 | 8 KV cache storage profiles (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`) | `include/infernix/kv_format.h`, `src/ops/kv_cache/` | Analyzed | VQ2/K4V2 include Hadamard H256 + recent-768 window |
+| FMT-01 | Direct scalar formats (`bf16`, `fp32`, `int32`) | `src/artifact/formats.cpp`, `docs/maintainer/tensor-formats.md` | Tested | Exact `f64` reference decoding & schema checks tested |
+| FMT-02 | Row-split grouped int formats (`q2_g64_fp16`, `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16`) | `src/core/weight.h`, `row_split_k128_v1` | Tested | Bit-exact CPU `f64` decoders & geometries tested |
+| FMT-03 | NVFP4 (`nvfp4`, `nvfp4_mul`) in `block_scale_k16_m128x4_v1`, `nvfp4_rg16_v1`, `nvfp4_expert_rg16_v1` | `src/core/weight.h`, `docs/maintainer/storage-layouts.md` | Tested | Swizzle/unswizzle, Rg16 quad packing & `weight_scale_2` tested |
+| FMT-04 | Scaled FP8 (`fp8_e4m3fn_row_bf16`, `fp8_e4m3fn_row_f32`, `fp8_e4m3fn_b128`, `fp8_e4m3fn_g32_e8m0` MXFP8) | `src/core/weight.h`, `row_scale_v1`, `g32_scale_rows16_v1`, `fp8_expert_b128_v1`, `mxfp8_expert_rg16_v1` | Tested | Row/tile/MXFP8 fragment decoders & UE8M0 `[3, 246]` checks tested |
+| FMT-05 | 12 GGUF formats + `ggml_q8_0` (`ggml_rows_v1`, `ggml_tiles16_v1`, 3 expert bank layouts) | `src/core/ggml_format.h`, `src/ops/ggml/` | Implemented | Exact GGUF block geometry & schema parsing; GGML Ops pending `infernix-ops` |
+| FMT-06 | Load-time packed `bf16_p12` (`P12Rows`) & `q8_tiles16` (`Q8Tiles16`) | `src/models/bf16_packing.cpp`, `include/infernix/ops/bf16_p12.h`, `q8_g32.h` | Implemented | `bf16_p12_geometry` & `Q8Tiles16` offset math; runtime packers/kernels pending `infernix-ops` |
+| FMT-07 | 8 KV cache storage profiles (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`) | `include/infernix/kv_format.h`, `src/ops/kv_cache/` | Implemented | All 8 token-head sizes (`1024..132`) tested; GPU KV kernels pending `infernix-ops` |
 
 ## 4. Mathematical Operations (`src/ops/`)
 
