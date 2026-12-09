@@ -10,8 +10,10 @@ members = [
     "crates/infernix-runtime",
     "crates/infernix-product",
     "crates/infernix-serving",
+    "crates/infernix-launcher-core",
     "apps/infernix",
     "apps/infernix-serve",
+    "apps/infernix-launcher",
     "apps/infernix-perplexity",
     "apps/infernix-certify",
 ]
@@ -38,22 +40,26 @@ infernix-models = { path = "crates/infernix-models" }
 infernix-runtime = { path = "crates/infernix-runtime" }
 infernix-product = { path = "crates/infernix-product" }
 infernix-serving = { path = "crates/infernix-serving" }
+infernix-launcher-core = { path = "crates/infernix-launcher-core" }
 
 axum = "0.8"
 base64 = "0.22"
 fancy-regex = "0.14"
 futures-core = "0.3"
 half = "2.4"
+hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 libc = "0.2"
 libloading = "0.8"
 minijinja = "2"
 parking_lot = "0.12"
 regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
 thiserror = "2.0"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "signal", "time", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "signal", "time", "io-util", "process"] }
 tokio-stream = "0.1"
 toml = "0.8"
 unicode-normalization = "0.1"

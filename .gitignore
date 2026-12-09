@@ -1,5 +1,7 @@
-# Rust build artifacts
+# Rust build artifacts & WebUI node_modules/dist
 /target/
+**/node_modules/
+apps/infernix-launcher/web/dist/
 **/*.rs.bk
 *.pdb
 *.tmp

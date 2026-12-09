@@ -1,0 +1,25 @@
+[package]
+name = "infernix-launcher-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+infernix-core = { workspace = true }
+infernix-artifact = { workspace = true }
+infernix-product = { workspace = true }
+
+axum = { workspace = true }
+futures-core = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+
+[lints]
+workspace = true

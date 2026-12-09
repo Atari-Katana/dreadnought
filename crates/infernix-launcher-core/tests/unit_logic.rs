@@ -1,0 +1,259 @@
+//! Unit tests for launcher args, auth/SHA-256, routing globs, atomic store, and artifact scanning.
+
+use std::fs;
+use std::net::IpAddr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use infernix_launcher_core::args::{
+    command_line_for_display, context_length, find_flag, flag_value, remove_flag,
+    render_launch_script_sh, set_flag, strip_managed_flags,
+};
+use infernix_launcher_core::artifact_scan::scan_artifact_dirs;
+use infernix_launcher_core::auth::{
+    SessionStore, authenticate_key, create_api_key, is_loopback_peer, sha256_hex,
+};
+use infernix_launcher_core::routing::{resolve_requested_model, wildcard_match};
+use infernix_launcher_core::store::{DataDirLock, LauncherStore};
+use infernix_launcher_core::types::{
+    ApiKeyScope, ArtifactEntry, ArtifactKind, ChatRecord, EnvVar, ModelConfig, ModelRoute,
+    UnknownModelPolicy,
+};
+
+fn tmp_dir(tag: &str) -> std::path::PathBuf {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let d = std::env::temp_dir().join(format!("infernix_lch_unit_{tag}_{ns}"));
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn args_and_script_rendering() {
+    let mut args = vec![
+        "--host".into(),
+        "0.0.0.0".into(),
+        "--port=8080".into(),
+        "--max-context".into(),
+        "4096".into(),
+        "--kv-dtype".into(),
+        "fp8".into(),
+    ];
+    assert!(find_flag(&args, "--port").is_some());
+    assert_eq!(flag_value(&args, "--max-context").as_deref(), Some("4096"));
+    assert_eq!(context_length(&args), 4096);
+
+    let stripped = strip_managed_flags(&mut args);
+    assert_eq!(stripped, vec!["--host", "--port"]);
+    assert!(find_flag(&args, "--host").is_none());
+
+    set_flag(&mut args, "--kv-dtype", "nvfp4");
+    assert_eq!(flag_value(&args, "--kv-dtype").as_deref(), Some("nvfp4"));
+    remove_flag(&mut args, "--max-context");
+    assert_eq!(context_length(&args), 8192);
+
+    let sh = render_launch_script_sh(
+        "/opt/infernix/infernix-serve",
+        "/models/qwen 3.5.infernix",
+        &args,
+        &[EnvVar {
+            name: "CUDA_VISIBLE_DEVICES".into(),
+            value: "0".into(),
+        }],
+    );
+    assert!(sh.contains("export CUDA_VISIBLE_DEVICES=0"));
+    assert!(sh.contains("'/models/qwen 3.5.infernix'"));
+    assert!(command_line_for_display(&["a".into(), "b c".into()]).contains("'b c'"));
+}
+
+#[test]
+fn auth_keys_sessions_and_loopback() {
+    let (mut rec, created) = create_api_key("dev-key".into(), ApiKeyScope::Admin, 1);
+    assert!(created.key.starts_with("inx-"));
+    assert_eq!(rec.sha256_hex, sha256_hex(created.key.as_bytes()));
+    assert!(rec.last_used_at.is_none());
+
+    let mut list = vec![rec.clone()];
+    assert!(authenticate_key("wrong", &mut list).is_none());
+    let matched = authenticate_key(&created.key, &mut list).unwrap();
+    assert_eq!(matched.id, rec.id);
+    assert!(matched.last_used_at.is_some());
+    rec = matched.clone();
+    assert_eq!(rec.scope, ApiKeyScope::Admin);
+
+    let ss = SessionStore::default();
+    let tok = ss.issue(&rec.id);
+    assert!(ss.validate(&tok));
+    ss.revoke(&tok);
+    assert!(!ss.validate(&tok));
+
+    assert!(is_loopback_peer(Some(
+        "127.0.0.1".parse::<IpAddr>().unwrap()
+    )));
+    assert!(!is_loopback_peer(Some(
+        "10.0.0.5".parse::<IpAddr>().unwrap()
+    )));
+}
+
+#[test]
+fn routing_globs_and_policies() {
+    assert!(wildcard_match(
+        "claude-*haiku*",
+        "claude-3-5-haiku-20241022"
+    ));
+    assert!(!wildcard_match("claude-*haiku*", "claude-3-7-sonnet"));
+
+    let arts = vec![ArtifactEntry {
+        key: "k1".into(),
+        path: "/m/a.infernix".into(),
+        name: "qwen-9b".into(),
+        size_bytes: 100,
+        arch: None,
+        family: "qwen3.5".into(),
+        kind: ArtifactKind::Model,
+        has_tokenizer: true,
+        has_vision: false,
+        vocab_size: Some(32),
+        max_position_embeddings: Some(256),
+    }];
+    let cfgs = vec![
+        ModelConfig {
+            id: "k1".into(),
+            artifact_key: "k1".into(),
+            name: "qwen-9b".into(),
+            alias: Some("fast-qwen".into()),
+            args: vec![],
+            env: vec![],
+            updated_at: 1,
+        },
+        ModelConfig {
+            id: "k1@deadbeef".into(),
+            artifact_key: "k1".into(),
+            name: "qwen-9b-thinking".into(),
+            alias: None,
+            args: vec![],
+            env: vec![],
+            updated_at: 2,
+        },
+    ];
+    let routes = vec![ModelRoute {
+        pattern: "*haiku*".into(),
+        target: "loaded".into(),
+    }];
+
+    // Pin loaded overrides explicit request.
+    let res = resolve_requested_model(
+        Some("fast-qwen"),
+        Some("k1@deadbeef"),
+        true,
+        &routes,
+        UnknownModelPolicy::Reject,
+        None,
+        &cfgs,
+        &arts,
+    )
+    .unwrap();
+    assert_eq!(res.config_id, "k1@deadbeef");
+
+    // Glob route resolves `*haiku*` -> `loaded`.
+    let res = resolve_requested_model(
+        Some("claude-haiku-test"),
+        Some("k1@deadbeef"),
+        false,
+        &routes,
+        UnknownModelPolicy::Reject,
+        None,
+        &cfgs,
+        &arts,
+    )
+    .unwrap();
+    assert_eq!(res.config_id, "k1@deadbeef");
+
+    // Alias lookup works.
+    let res = resolve_requested_model(
+        Some("fast-qwen"),
+        None,
+        false,
+        &routes,
+        UnknownModelPolicy::Reject,
+        None,
+        &cfgs,
+        &arts,
+    )
+    .unwrap();
+    assert_eq!(res.config_id, "k1");
+
+    // Reject vs Loaded fallback for unknown model.
+    assert!(
+        resolve_requested_model(
+            Some("unknown"),
+            Some("k1"),
+            false,
+            &[],
+            UnknownModelPolicy::Reject,
+            None,
+            &cfgs,
+            &arts,
+        )
+        .is_none()
+    );
+    assert_eq!(
+        resolve_requested_model(
+            Some("unknown"),
+            Some("k1"),
+            false,
+            &[],
+            UnknownModelPolicy::Loaded,
+            None,
+            &cfgs,
+            &arts,
+        )
+        .unwrap()
+        .config_id,
+        "k1"
+    );
+}
+
+#[test]
+fn store_persistence_lock_and_artifact_scanner() {
+    let dir = tmp_dir("store");
+    let _lock = DataDirLock::acquire(&dir).unwrap();
+    let mut store = LauncherStore::open(dir.clone()).unwrap();
+    store.record_usage("qwen-9b", 12, 34);
+    store.append_event("test", "hello event");
+    store
+        .save_chat(ChatRecord {
+            id: "c1".into(),
+            title: "First".into(),
+            model: Some("k1".into()),
+            updated_at: 100,
+            messages: vec![serde_json::json!({"role":"user","content":"hi"})],
+        })
+        .unwrap();
+    assert_eq!(store.list_chats().unwrap().len(), 1);
+    drop(store);
+
+    let reopened = LauncherStore::open(dir.clone()).unwrap();
+    assert_eq!(reopened.usage.total_completion_tokens, 34);
+    assert_eq!(reopened.events.len(), 1);
+    assert_eq!(reopened.get_chat("c1").unwrap().title, "First");
+
+    // Scan synthetic auxiliary files (ngram, sidecar, secondary shard skipped, PEFT adapter).
+    let scan_dir = dir.join("scan");
+    fs::create_dir_all(scan_dir.join("my_lora")).unwrap();
+    fs::write(scan_dir.join("my_lora/adapter_config.json"), "{}").unwrap();
+    fs::write(scan_dir.join("my_lora/adapter_model.safetensors"), b"stub").unwrap();
+    fs::write(scan_dir.join("wiki.ngram"), b"NG").unwrap();
+    fs::write(scan_dir.join("sidecar.safetensors"), b"SC").unwrap();
+    fs::write(scan_dir.join("m-00002-of-00002.infernix"), b"shard2").unwrap();
+
+    let (arts, warnings) = scan_artifact_dirs(&[scan_dir.to_string_lossy().into_owned()], 3);
+    assert!(warnings.is_empty());
+    assert!(arts.iter().any(|a| a.kind == ArtifactKind::Adapter));
+    assert!(arts.iter().any(|a| a.kind == ArtifactKind::Ngram));
+    assert!(arts.iter().any(|a| a.kind == ArtifactKind::Sidecar));
+    assert!(!arts.iter().any(|a| a.path.contains("00002-of-00002")));
+
+    let _ = fs::remove_dir_all(&dir);
+}

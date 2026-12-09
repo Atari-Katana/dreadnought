@@ -50,6 +50,7 @@ pub struct ServeOptions {
     pub fast_path_exclusions: Vec<FastPath>,
     pub reproducible: bool,
     pub allow_prefix_reuse: bool,
+    pub prefix_cache_file: Option<PathBuf>,
     pub request_log_jsonl: Option<PathBuf>,
     pub config_path: Option<String>,
     pub config_arguments: Vec<String>,
@@ -88,6 +89,7 @@ impl Default for ServeOptions {
             fast_path_exclusions: Vec::new(),
             reproducible: false,
             allow_prefix_reuse: true,
+            prefix_cache_file: None,
             request_log_jsonl: None,
             config_path: None,
             config_arguments: Vec::new(),
@@ -136,6 +138,7 @@ impl ServeOptions {
             logits_dtype: self.logits_dtype,
             lora: self.lora_path.clone(),
             ablate: self.ablate_sidecar_path.clone(),
+            prefix_cache_file: self.prefix_cache_file.clone(),
             apply_ablate_default: self.ablate_sidecar_path.is_some() && !self.dynamic_ablation,
             ..EngineOptions::default()
         }
@@ -279,6 +282,11 @@ const SERVE_SCHEMA: &[ConfigOption] = &[
         repeatable: false,
     },
     ConfigOption {
+        name: "--prefix-cache-file",
+        takes_value: true,
+        repeatable: false,
+    },
+    ConfigOption {
         name: "--request-log-jsonl",
         takes_value: true,
         repeatable: false,
@@ -396,6 +404,7 @@ pub fn parse_serve_options(raw_args: &[String]) -> ProductResult<ServeOptions> {
                 out.fast_paths_enabled = false;
             }
             "--prefix-reuse" => out.allow_prefix_reuse = parse_toggle_bool(&next(&mut i, a)?, a)?,
+            "--prefix-cache-file" => out.prefix_cache_file = Some(PathBuf::from(next(&mut i, a)?)),
             "--request-log-jsonl" => out.request_log_jsonl = Some(PathBuf::from(next(&mut i, a)?)),
             other => {
                 return Err(ProductError::InvalidArgument(format!(
