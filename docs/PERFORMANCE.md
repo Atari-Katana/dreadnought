@@ -42,6 +42,29 @@ Pure native Rust `infernix-tools convert-safetensors` (`515` tensors + `5` resou
   - `--kv-dtype bf16`: `mean_nll=5.156098`, `perplexity=173.486111`, `1.59 s`
   - `--kv-dtype fp8`: `mean_nll=5.152322`, `perplexity=172.832342`, `1.37 s`
 
+## TTFT, Prefill, Decode TPS & Throughput (`Qwen/Qwen3.5-4B`, `infernix-tools bench-infer`)
+
+Measured on `NVIDIA GeForce RTX 5060 Ti` (`sm_120a`, 16 GiB VRAM) using `target/release/infernix-tools bench-infer` (`allow_prefix_reuse=false`, greedy `temp=0`, `ignore_eos=true`, explicit warmup `1` iteration) against natively converted `Qwen/Qwen3.5-4B` v3 artifacts (32 layers, `H=2560`, `IR=9216`, `head_dim=256`):
+
+| Variant | Weights | Prompt / New / Conc / KV | TTFT (ms) | Prefill (tok/s) | Decode TPS (tok/s/req) | TPOT (ms/tok) | Agg Output (tok/s) | Total E2E (tok/s) |
+|---|---|---|---|---|---|---|---|---|
+| `bf16` | `8658 MiB` | `32 / 64 / 1 / bf16` | `526.55` | `60.8` | `31.02` | `32.23` | `25.03` | `37.5` |
+| `bf16` | `8658 MiB` | `128 / 64 / 1 / bf16` | `1998.91` | `64.0` | `29.82` | `33.53` | `15.57` | `46.7` |
+| `bf16` | `8658 MiB` | `512 / 64 / 1 / bf16` | `7854.45` | `65.2` | `25.71` | `38.90` | `6.21` | `55.9` |
+| `bf16` | `8658 MiB` | `128 / 64 / 1 / fp8` | `2007.03` | `63.8` | `25.80` | `38.75` | `14.39` | `43.2` |
+| `bf16` | `8658 MiB` | `128 / 64 / 1 / int8` | `2001.07` | `64.0` | `30.56` | `32.72` | `15.75` | `47.3` |
+| `bf16` | `8658 MiB` | `128 / 64 / 1 / nvfp4` | `2016.36` | `63.5` | `27.23` | `36.72` | `14.78` | `44.3` |
+| `bf16` | `8658 MiB` | `128 / 64 / 2 / fp8` | `3029.63` | `47.7` | `11.08` | `92.97` | `14.37` | `43.1` |
+| `bf16` | `8658 MiB` | `128 / 64 / 4 / fp8` | `5111.49` | `32.9` | `5.17` | `199.81` | `14.38` | `43.1` |
+| `fp8` | `4941 MiB` | `128 / 64 / 1 / fp8` | `3198.70` | `40.0` | `17.38` | `57.53` | `9.38` | `28.1` |
+| `fp8` | `4941 MiB` | `128 / 64 / 4 / fp8` | `8122.16` | `20.7` | `3.44` | `301.69` | `9.38` | `28.2` |
+| `q4` | `3195 MiB` | `128 / 64 / 1 / fp8` | `2232.64` | `57.3` | `22.66` | `44.12` | `12.77` | `38.3` |
+| `q4` | `3195 MiB` | `128 / 64 / 4 / fp8` | `5703.26` | `29.5` | `4.56` | `226.34` | `12.75` | `38.3` |
+| `nvfp4` | `3317 MiB` | `128 / 64 / 1 / fp8` | `5875.50` | `21.8` | `8.51` | `117.46` | `4.82` | `14.5` |
+| `nvfp4` | `3317 MiB` | `128 / 64 / 4 / fp8` | `14987.60` | `11.2` | `1.72` | `600.37` | `4.82` | `14.5` |
+
+*Conversion timings (`target/release/infernix-tools convert-safetensors` multi-threaded + binary-searched E4M3FN): `fp8` `31.04s`, `q4` `21.20s`, `nvfp4` `23.76s`.*
+
 ## Synthetic End-to-End Inference (`target/release/infernix`)
 
 - Model: Synthetic `Qwen3_5ForCausalLM` v3 (2 layers: 1x `linear_attention` GDN + 1x `full_attention`, `hidden_size=16`, `vocab_size=32`, BF16)

@@ -19,6 +19,10 @@ use infernix_ops::linear::LinearOutDType;
 use infernix_runtime::engine::Engine;
 use infernix_runtime::types::{EngineOptions, GenerationRequest, KvCapacityPolicy, ScoreOptions};
 
+fn art_str_or(p: &std::path::Path) -> &str {
+    p.to_str().unwrap()
+}
+
 #[test]
 fn v3_uses_fused_parent_packing_and_gpu_swiglu_equivalence() {
     let bin = env!("CARGO_BIN_EXE_infernix-tools");
@@ -401,6 +405,34 @@ fn v3_uses_fused_parent_packing_and_gpu_swiglu_equivalence() {
             .unwrap();
         assert!(sc.mean_nll.is_finite() && sc.perplexity.is_finite());
         eng.shutdown();
+        if dt == "bf16" {
+            let b_out = Command::new(bin)
+                .args([
+                    "bench-infer",
+                    art_str_or(&bf16_art),
+                    "--prompt-tokens",
+                    "16",
+                    "--max-new",
+                    "8",
+                    "--warmup",
+                    "1",
+                    "--iters",
+                    "2",
+                    "--json",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                b_out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&b_out.stderr)
+            );
+            let bj: serde_json::Value = serde_json::from_slice(&b_out.stdout).unwrap();
+            assert!(bj["ttft_ms"].as_f64().unwrap() > 0.0);
+            assert!(bj["prefill_tok_s"].as_f64().unwrap() > 0.0);
+            assert!(bj["decode_tps"].as_f64().unwrap() > 0.0);
+            assert!(bj["e2e_tps"].as_f64().unwrap() > 0.0);
+        }
         if dt == "nvfp4" {
             assert_ne!(
                 rd.describe_tensor(

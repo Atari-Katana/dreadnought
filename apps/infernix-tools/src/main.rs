@@ -2,6 +2,7 @@
 //! Safetensors->v3 conversion, TOML config generation, GPU benchmarks, and reproducible digest.
 
 mod bench_cmd;
+mod bench_infer_cmd;
 mod convert_cmd;
 mod hf_config;
 mod hf_mixers;
@@ -17,6 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use bench_cmd::{cmd_bench_gpu, cmd_digest};
+use bench_infer_cmd::parse_and_run_bench_infer;
 use convert_cmd::{cmd_convert_safetensors, cmd_gen_config};
 use inspect_cmd::{cmd_inspect, cmd_validate};
 use quantize::TargetDType;
@@ -30,6 +32,7 @@ fn usage(argv0: &str) -> String {
            convert-safetensors --input-dir DIR --output OUT.infernix [--shard-mib N] [--dtype bf16|fp32|fp8|q8|q4|nvfp4]\n  \
            gen-config <artifact.infernix> --out FILE.toml [--device N]\n  \
            bench-gpu [--device N] [--m M] [--n N] [--k K] [--iters N]\n  \
+           bench-infer <artifact.infernix> [--prompt-tokens N] [--max-new N] [--kv-dtype D] [--concurrency N] [--spec M] [--iters N] [--warmup N] [--device N] [--json]\n  \
            digest <artifact.infernix> [--prompt TEXT] [--max-new N] [--device N]\n  \
            --version | --help"
     )
@@ -152,6 +155,7 @@ fn run() -> Result<(), String> {
             }
             cmd_bench_gpu(device, m, n, k, iters)
         }
+        "bench-infer" => parse_and_run_bench_infer(rest),
         "digest" => {
             let mut art = PathBuf::new();
             let mut prompt = String::from("hello");

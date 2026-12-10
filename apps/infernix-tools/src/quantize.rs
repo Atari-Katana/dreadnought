@@ -1,12 +1,13 @@
 //! Native Rust quantization codecs for `convert-safetensors --dtype`
 //! (`bf16`, `fp32`, `fp8`, `q8`, `q4`, `nvfp4`).
 
+use std::sync::OnceLock;
+
 use infernix_artifact::safetensors::{SafetensorsDType, SafetensorsFile, SafetensorsTensor};
 use infernix_core::dtype::{
-    bf16_bits_to_f32, decode_e2m1_f64, decode_e4m3fn_f64, f32_to_bf16_bits, f32_to_fp16_bits,
-    fp16_bits_to_f32,
+    bf16_bits_to_f32, decode_e4m3fn_f64, f32_to_bf16_bits, f32_to_fp16_bits, fp16_bits_to_f32,
 };
-use infernix_core::weight::{QType, QuantLayout, weight_geometry, weight_scale_offset};
+use infernix_core::weight::{QType, QuantLayout, weight_geometry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetDType {
@@ -112,21 +113,28 @@ fn encode_dense_fp32(
     Ok(out)
 }
 
+fn e4m3fn_table() -> &'static [f64; 127] {
+    static TBL: OnceLock<[f64; 127]> = OnceLock::new();
+    TBL.get_or_init(|| {
+        std::array::from_fn(|i| decode_e4m3fn_f64(i as u8).expect("valid e4m3fn code"))
+    })
+}
+
 fn encode_e4m3fn_nonneg_f64(mag: f64) -> u8 {
     if mag <= 0.0 || mag.is_nan() {
         return 0;
     }
-    let mut best_code = 0u8;
-    let mut best_err = f64::INFINITY;
-    for code in 0u8..=0x7E {
-        let v = decode_e4m3fn_f64(code).unwrap();
-        let err = (v - mag).abs();
-        if err < best_err {
-            best_err = err;
-            best_code = code;
-        }
+    let tbl = e4m3fn_table();
+    let idx = tbl.partition_point(|&v| v < mag);
+    if idx == 0 {
+        0
+    } else if idx >= tbl.len() {
+        (tbl.len() - 1) as u8
+    } else if (tbl[idx] - mag) < (mag - tbl[idx - 1]) {
+        idx as u8
+    } else {
+        (idx - 1) as u8
     }
-    best_code
 }
 
 fn encode_e4m3fn_f64(x: f64) -> u8 {
@@ -142,20 +150,34 @@ fn encode_e4m3fn_f64(x: f64) -> u8 {
 
 fn encode_e2m1_f64(x: f64) -> u8 {
     let ax = x.abs();
-    let mut best = 0u8;
-    let mut best_err = f64::INFINITY;
-    for idx in 0u8..8 {
-        let err = (decode_e2m1_f64(idx) - ax).abs();
-        if err < best_err {
-            best_err = err;
-            best = idx;
-        }
-    }
+    let best = if ax <= 0.25 {
+        0
+    } else if ax <= 0.75 {
+        1
+    } else if ax <= 1.25 {
+        2
+    } else if ax <= 1.75 {
+        3
+    } else if ax <= 2.5 {
+        4
+    } else if ax <= 3.5 {
+        5
+    } else if ax <= 5.0 {
+        6
+    } else {
+        7
+    };
     if best == 0 || x >= 0.0 {
         best
     } else {
         best | 0x08
     }
+}
+
+fn worker_count(units: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(units.max(1))
 }
 
 fn quantize_fp8_row(vals: &[f32], n: u64, k: u64) -> Result<Vec<u8>, String> {
@@ -164,23 +186,38 @@ fn quantize_fp8_row(vals: &[f32], n: u64, k: u64) -> Result<Vec<u8>, String> {
     let mut out = vec![0u8; geom.bytes as usize];
     let scale_off = geom.scale_offset as usize;
     let (nu, ku) = (n as usize, k as usize);
-    for r in 0..nu {
-        let row = &vals[r * ku..(r + 1) * ku];
-        let max_abs = row.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-        let raw_scale = if max_abs == 0.0 { 0.0 } else { max_abs / 448.0 };
-        let s_bits = if raw_scale == 0.0 {
-            0
-        } else {
-            f32_to_bf16_bits(raw_scale).min(0x7F7F)
-        };
-        out[scale_off + r * 2..scale_off + r * 2 + 2].copy_from_slice(&s_bits.to_le_bytes());
-        let scale = f64::from(bf16_bits_to_f32(s_bits));
-        if scale > 0.0 {
-            for (c, &v) in row.iter().enumerate() {
-                out[r * ku + c] = encode_e4m3fn_f64(f64::from(v) / scale);
-            }
+    let (code_part, scale_tail) = out.split_at_mut(scale_off);
+    let rows_per = nu.div_ceil(worker_count(nu));
+    std::thread::scope(|s| {
+        for ((v_blk, c_blk), s_blk) in vals
+            .chunks(rows_per * ku)
+            .zip(code_part[..nu * ku].chunks_mut(rows_per * ku))
+            .zip(scale_tail[..nu * 2].chunks_mut(rows_per * 2))
+        {
+            s.spawn(move || {
+                for ((row, c_row), s_row) in v_blk
+                    .chunks_exact(ku)
+                    .zip(c_blk.chunks_exact_mut(ku))
+                    .zip(s_blk.chunks_exact_mut(2))
+                {
+                    let max_abs = row.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+                    let raw_scale = if max_abs == 0.0 { 0.0 } else { max_abs / 448.0 };
+                    let s_bits = if raw_scale == 0.0 {
+                        0
+                    } else {
+                        f32_to_bf16_bits(raw_scale).min(0x7F7F)
+                    };
+                    s_row.copy_from_slice(&s_bits.to_le_bytes());
+                    let scale = f64::from(bf16_bits_to_f32(s_bits));
+                    if scale > 0.0 {
+                        for (dst, &v) in c_row.iter_mut().zip(row.iter()) {
+                            *dst = encode_e4m3fn_f64(f64::from(v) / scale);
+                        }
+                    }
+                }
+            });
         }
-    }
+    });
     Ok(out)
 }
 
@@ -197,42 +234,56 @@ fn quantize_row_split(vals: &[f32], n: u64, k: u64, qtype: QType) -> Result<Vec<
     } else {
         7.0_f32
     };
-    for r in 0..nu {
-        let row = &vals[r * ku..(r + 1) * ku];
-        for g in 0..ku.div_ceil(gsz) {
-            let c0 = g * gsz;
-            let c1 = (c0 + gsz).min(ku);
-            let max_abs = row[c0..c1].iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-            let raw_scale = if max_abs == 0.0 { 0.0 } else { max_abs / max_q };
-            let s_bits = if raw_scale == 0.0 {
-                0
-            } else {
-                f32_to_fp16_bits(raw_scale).min(0x7BFF)
-            };
-            let s_pos = scale_off + r * scale_row + g * 2;
-            out[s_pos..s_pos + 2].copy_from_slice(&s_bits.to_le_bytes());
-            let scale = fp16_bits_to_f32(s_bits);
-            if scale == 0.0 {
-                continue;
-            }
-            let inv = 1.0_f32 / scale;
-            for (elem, &v) in row[c0..c1].iter().enumerate() {
-                if qtype == QType::Q8G32Fp16 {
-                    let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
-                    out[r * code_row + c0 + elem] = q as u8;
-                } else {
-                    let q = (v * inv).round().clamp(-8.0, 7.0) as i8;
-                    let nib = (q as u8) & 0x0F;
-                    let idx = r * code_row + g * 32 + elem / 2;
-                    if elem.is_multiple_of(2) {
-                        out[idx] |= nib;
-                    } else {
-                        out[idx] |= nib << 4;
+    let (code_part, scale_tail) = out.split_at_mut(scale_off);
+    let rows_per = nu.div_ceil(worker_count(nu));
+    std::thread::scope(|s| {
+        for ((v_blk, c_blk), s_blk) in vals
+            .chunks(rows_per * ku)
+            .zip(code_part[..nu * code_row].chunks_mut(rows_per * code_row))
+            .zip(scale_tail[..nu * scale_row].chunks_mut(rows_per * scale_row))
+        {
+            s.spawn(move || {
+                for ((row, c_row), s_row) in v_blk
+                    .chunks_exact(ku)
+                    .zip(c_blk.chunks_exact_mut(code_row))
+                    .zip(s_blk.chunks_exact_mut(scale_row))
+                {
+                    for g in 0..ku.div_ceil(gsz) {
+                        let c0 = g * gsz;
+                        let c1 = (c0 + gsz).min(ku);
+                        let max_abs = row[c0..c1].iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+                        let raw_scale = if max_abs == 0.0 { 0.0 } else { max_abs / max_q };
+                        let s_bits = if raw_scale == 0.0 {
+                            0
+                        } else {
+                            f32_to_fp16_bits(raw_scale).min(0x7BFF)
+                        };
+                        s_row[g * 2..g * 2 + 2].copy_from_slice(&s_bits.to_le_bytes());
+                        let scale = fp16_bits_to_f32(s_bits);
+                        if scale == 0.0 {
+                            continue;
+                        }
+                        let inv = 1.0_f32 / scale;
+                        for (elem, &v) in row[c0..c1].iter().enumerate() {
+                            if qtype == QType::Q8G32Fp16 {
+                                let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                                c_row[c0 + elem] = q as u8;
+                            } else {
+                                let q = (v * inv).round().clamp(-8.0, 7.0) as i8;
+                                let nib = (q as u8) & 0x0F;
+                                let idx = g * 32 + elem / 2;
+                                if elem.is_multiple_of(2) {
+                                    c_row[idx] |= nib;
+                                } else {
+                                    c_row[idx] |= nib << 4;
+                                }
+                            }
+                        }
                     }
                 }
-            }
+            });
         }
-    }
+    });
     Ok(out)
 }
 
@@ -252,39 +303,61 @@ fn quantize_nvfp4(vals: &[f32], n: u64, k: u64) -> Result<Vec<u8>, String> {
     let d_off = geom.divisor_offset as usize;
     out[d_off..d_off + 4].copy_from_slice(&coeff.to_le_bytes());
 
-    let ku = k as usize;
+    let (nu, ku) = (n as usize, k as usize);
     let code_row = ku / 2;
-    for r in 0..n {
-        let row = &vals[(r as usize) * ku..((r as usize) + 1) * ku];
-        for g in 0..(k / 16) {
-            let c0 = (g as usize) * 16;
-            let g_max = row[c0..c0 + 16]
-                .iter()
-                .map(|v| f64::from(v.abs()))
-                .fold(0.0_f64, f64::max);
-            let raw_scale = if g_max == 0.0 {
-                0.0
-            } else {
-                g_max / (6.0 * f64::from(coeff))
-            };
-            let s_byte = encode_e4m3fn_nonneg_f64(raw_scale);
-            let s_off = weight_scale_offset(&geom, r, g).map_err(|e| e.to_string())? as usize;
-            out[s_off] = s_byte;
-            let s_val = decode_e4m3fn_f64(s_byte).unwrap_or(0.0) * f64::from(coeff);
-            if s_val == 0.0 {
-                continue;
-            }
-            for elem in 0..16 {
-                let nib = encode_e2m1_f64(f64::from(row[c0 + elem]) / s_val);
-                let byte_idx = (r as usize) * code_row + (c0 + elem) / 2;
-                if (c0 + elem).is_multiple_of(2) {
-                    out[byte_idx] |= nib;
-                } else {
-                    out[byte_idx] |= nib << 4;
+    let n_tiles = nu / 128;
+    let k_tiles = ku / 64;
+    let tile_scale_bytes = k_tiles * 512;
+    let tiles_per = n_tiles.div_ceil(worker_count(n_tiles));
+    let (code_part, rest) = out.split_at_mut(geom.scale_offset as usize);
+    let scale_part = &mut rest[..n_tiles * tile_scale_bytes];
+    std::thread::scope(|s| {
+        for ((v_blk, c_blk), s_blk) in vals
+            .chunks(tiles_per * 128 * ku)
+            .zip(code_part[..nu * code_row].chunks_mut(tiles_per * 128 * code_row))
+            .zip(scale_part.chunks_mut(tiles_per * tile_scale_bytes))
+        {
+            s.spawn(move || {
+                for (r_local, (row, c_row)) in v_blk
+                    .chunks_exact(ku)
+                    .zip(c_blk.chunks_exact_mut(code_row))
+                    .enumerate()
+                {
+                    let rt = r_local / 128;
+                    let inner = r_local % 128;
+                    let swiz_row = (inner % 32) * 16 + (inner / 32) * 4;
+                    for g in 0..(ku / 16) {
+                        let c0 = g * 16;
+                        let g_max = row[c0..c0 + 16]
+                            .iter()
+                            .map(|v| f64::from(v.abs()))
+                            .fold(0.0_f64, f64::max);
+                        let raw_scale = if g_max == 0.0 {
+                            0.0
+                        } else {
+                            g_max / (6.0 * f64::from(coeff))
+                        };
+                        let s_byte = encode_e4m3fn_nonneg_f64(raw_scale);
+                        let s_off = (rt * k_tiles + (g >> 2)) * 512 + swiz_row + (g & 3);
+                        s_blk[s_off] = s_byte;
+                        let s_val = decode_e4m3fn_f64(s_byte).unwrap_or(0.0) * f64::from(coeff);
+                        if s_val == 0.0 {
+                            continue;
+                        }
+                        for elem in 0..16 {
+                            let nib = encode_e2m1_f64(f64::from(row[c0 + elem]) / s_val);
+                            let byte_idx = (c0 + elem) / 2;
+                            if (c0 + elem).is_multiple_of(2) {
+                                c_row[byte_idx] |= nib;
+                            } else {
+                                c_row[byte_idx] |= nib << 4;
+                            }
+                        }
+                    }
                 }
-            }
+            });
         }
-    }
+    });
     Ok(out)
 }
 
