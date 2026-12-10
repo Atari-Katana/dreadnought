@@ -23,6 +23,9 @@ pub fn cmd_bench_gpu(
     k: usize,
     iters: usize,
 ) -> Result<(), String> {
+    if m == 0 || n == 0 || k == 0 || iters == 0 {
+        return Err("bench-gpu requires positive --m, --n, --k, and --iters".into());
+    }
     let info = inspect_device(device).map_err(|e| e.to_string())?;
     let ctx = CudaContext::new(device).map_err(|e| e.to_string())?;
     let stream = CudaStream::new(&ctx).map_err(|e| e.to_string())?;

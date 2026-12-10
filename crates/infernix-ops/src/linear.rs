@@ -7,13 +7,19 @@ use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
 use infernix_core::weight::{QType, QuantLayout, WeightGeometry};
 
 use crate::error::{OpsError, OpsResult};
-use crate::kernel_cache::{KernelCache, grid_1d};
+use crate::kernel_cache::KernelCache;
 
 const ROW_SRC: &str = include_str!("../kernels/linear_row.cu");
 const BLOCK_SRC: &str = include_str!("../kernels/linear_block.cu");
+const TILED_SRC: &str = include_str!("../kernels/linear_tiled.cu");
 const ROW_MOD: &str = "linear_row.cu";
 const BLOCK_MOD: &str = "linear_block.cu";
+const TILED_MOD: &str = "linear_tiled.cu";
 const BLOCK_THREADS: u32 = 256;
+const TILED_THREADS: u32 = 128;
+const TILED_BM: u32 = 32;
+const TILED_BN: u32 = 64;
+const TILED_MIN_M: usize = 8;
 
 /// Output scalar precision supported by [`linear`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,9 +44,9 @@ pub fn linear(
     y_out: CUdeviceptr,
     out_dtype: LinearOutDType,
 ) -> OpsResult<()> {
-    if m_rows == 0 || geom.shape.len() != 2 {
+    if m_rows == 0 || geom.shape.len() != 2 || geom.shape[0] == 0 || geom.shape[1] == 0 {
         return Err(OpsError::InvalidShape(format!(
-            "linear requires m_rows > 0 and rank-2 weight shape, got m={m_rows}, shape={:?}",
+            "linear requires m_rows > 0 and non-empty rank-2 weight shape, got m={m_rows}, shape={:?}",
             geom.shape
         )));
     }
@@ -56,34 +62,75 @@ pub fn linear(
     let threads_needed = warps_total
         .checked_mul(32)
         .ok_or_else(|| OpsError::InvalidShape("linear warp thread count overflow".into()))?;
-    let grid_x = grid_1d(threads_needed, BLOCK_THREADS);
+    let grid_x_u64 = (threads_needed as u64)
+        .div_ceil(u64::from(BLOCK_THREADS))
+        .max(1);
+    let grid_x = u32::try_from(grid_x_u64)
+        .ok()
+        .filter(|&g| g <= i32::MAX as u32)
+        .ok_or_else(|| {
+            OpsError::InvalidShape(format!(
+                "linear grid_x {grid_x_u64} exceeds CUDA max gridDim.x ({})",
+                i32::MAX
+            ))
+        })?;
     let mut out_f32 = i32::from(out_dtype == LinearOutDType::F32);
     let (mut px, mut pw, mut po) = (x_bf16, weight_ptr, y_out);
 
     match (geom.layout, geom.format) {
         (QuantLayout::Contiguous, QType::Bf16) => {
-            let module = cache.get_or_compile(ctx, ROW_MOD, ROW_SRC)?;
-            let func = module.function("linear_bf16_kernel")?;
-            let mut params: [*mut c_void; 7] = [
-                (&mut px as *mut CUdeviceptr).cast(),
-                (&mut pw as *mut CUdeviceptr).cast(),
-                (&mut po as *mut CUdeviceptr).cast(),
-                (&mut m_u32 as *mut u32).cast(),
-                (&mut n_u32 as *mut u32).cast(),
-                (&mut k_u32 as *mut u32).cast(),
-                (&mut out_f32 as *mut i32).cast(),
-            ];
-            // SAFETY: Valid `[m, k]` BF16 input, `[n, k]` BF16 weight, `[m, n]` out.
-            unsafe {
-                func.launch(
-                    [grid_x, 1, 1],
-                    [BLOCK_THREADS, 1, 1],
-                    0,
-                    stream,
-                    &mut params,
-                )
-            }?;
-            Ok(())
+            if m_rows >= TILED_MIN_M
+                && ctx.info().cc_major >= 8
+                && m_u32.div_ceil(TILED_BM) <= u32::from(u16::MAX)
+            {
+                let module = cache.get_or_compile(ctx, TILED_MOD, TILED_SRC)?;
+                let func = module.function("linear_bf16_tiled_kernel")?;
+                let grid_x_tiled = n_u32.div_ceil(TILED_BN).max(1);
+                let grid_y_tiled = m_u32.div_ceil(TILED_BM).max(1);
+                let mut params: [*mut c_void; 7] = [
+                    (&mut px as *mut CUdeviceptr).cast(),
+                    (&mut pw as *mut CUdeviceptr).cast(),
+                    (&mut po as *mut CUdeviceptr).cast(),
+                    (&mut m_u32 as *mut u32).cast(),
+                    (&mut n_u32 as *mut u32).cast(),
+                    (&mut k_u32 as *mut u32).cast(),
+                    (&mut out_f32 as *mut i32).cast(),
+                ];
+                // SAFETY: Valid `[m, k]` BF16 input, `[n, k]` BF16 weight, `[m, n]` out.
+                unsafe {
+                    func.launch(
+                        [grid_x_tiled, grid_y_tiled, 1],
+                        [TILED_THREADS, 1, 1],
+                        0,
+                        stream,
+                        &mut params,
+                    )
+                }?;
+                Ok(())
+            } else {
+                let module = cache.get_or_compile(ctx, ROW_MOD, ROW_SRC)?;
+                let func = module.function("linear_bf16_kernel")?;
+                let mut params: [*mut c_void; 7] = [
+                    (&mut px as *mut CUdeviceptr).cast(),
+                    (&mut pw as *mut CUdeviceptr).cast(),
+                    (&mut po as *mut CUdeviceptr).cast(),
+                    (&mut m_u32 as *mut u32).cast(),
+                    (&mut n_u32 as *mut u32).cast(),
+                    (&mut k_u32 as *mut u32).cast(),
+                    (&mut out_f32 as *mut i32).cast(),
+                ];
+                // SAFETY: Valid `[m, k]` BF16 input, `[n, k]` BF16 weight, `[m, n]` out.
+                unsafe {
+                    func.launch(
+                        [grid_x, 1, 1],
+                        [BLOCK_THREADS, 1, 1],
+                        0,
+                        stream,
+                        &mut params,
+                    )
+                }?;
+                Ok(())
+            }
         }
         (
             QuantLayout::RowSplit,

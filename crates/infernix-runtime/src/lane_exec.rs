@@ -14,7 +14,9 @@ use crate::model_program::{HostStateSnapshot, LaneState, LoadedModel};
 use crate::prefix_index::{PrefixCacheIndex, SnapshotRef};
 use crate::sampling::sample_next_token;
 use crate::scheduler::{RequestSlotState, ScheduledRequest};
-use crate::speculative::{DraftCalibration, NgramProposer, verify_draft_chain};
+use crate::speculative::{
+    DraftCalibration, NgramProposer, calibrated_neural_steps, verify_draft_chain,
+};
 use crate::types::{
     GenerationRequest, GenerationResult, GenerationTokenEvent, RuntimeStats, ScoreResult,
     SlotSnapshot,
@@ -118,8 +120,15 @@ pub fn init_active_lane(
         if let Some(cidx) = choice.candidate_idx {
             let sref = matched.candidates[cidx].snapshot;
             if let Some(snap) = snapshots.get(&sref)
+                && snap.past_len > 0
+                && snap.past_len < req.prompt_tokens.len()
+                && snap
+                    .drafter
+                    .as_ref()
+                    .is_none_or(|d| d.ctx_len <= snap.past_len)
                 && model.has_gdn_state() != snap.gdn_layers.is_empty()
-                && lane_state.restore_snapshot(stream, snap).is_ok()
+                && (model.drafter.is_some() == snap.drafter.is_some())
+                && lane_state.restore_snapshot(ctx, stream, snap).is_ok()
             {
                 cached_prefix = snap.past_len;
                 prefix_index.pin_path(sref);
@@ -186,7 +195,7 @@ pub fn run_prefill_chunk(
     let end = (active.prefill_cursor + chunk_max.max(1)).min(active.req.prompt_tokens.len());
     let chunk = &active.req.prompt_tokens[active.prefill_cursor..end];
     let ablate = active.req.apply_ablate.unwrap_or(apply_ablate_default);
-    let logits = model.forward(ctx, stream, &mut active.lane_state, chunk, ablate)?;
+    let logits = model.forward_and_ingest(ctx, stream, &mut active.lane_state, chunk, ablate)?;
     let vocab = model.vocab_size();
     active.prefill_cursor = end;
     active.sched.prefill_remaining_tokens = (active.req.prompt_tokens.len() - end) as u32;
@@ -226,10 +235,30 @@ pub fn decode_one_lane(
 
     if active.pending_logits.is_none() {
         let last_tok = *full_hist.last().unwrap();
-        let draft = if rem_gen > 1 && ngram.max_draft > 0 {
-            ngram.propose(&full_hist, rem_gen - 1)
+        let (draft, draft_probs) = if rem_gen > 1 && active.grammar.is_none() {
+            if model.drafter.is_some() {
+                let steps =
+                    calibrated_neural_steps(calibration, model.drafter_default_steps(), rem_gen);
+                if steps > 0
+                    && let Some(out) = model.propose_neural_draft(
+                        ctx,
+                        stream,
+                        &mut active.lane_state,
+                        last_tok,
+                        steps,
+                    )?
+                {
+                    (out.tokens, Some(out.probs))
+                } else {
+                    (Vec::new(), None)
+                }
+            } else if ngram.max_draft > 0 {
+                (ngram.propose(&full_hist, rem_gen - 1), None)
+            } else {
+                (Vec::new(), None)
+            }
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         if !draft.is_empty() && active.grammar.is_none() {
             let gdn_snap = if model.has_gdn_state() {
@@ -241,14 +270,27 @@ pub fn decode_one_lane(
             let mut verify_in = Vec::with_capacity(1 + draft.len());
             verify_in.push(last_tok);
             verify_in.extend_from_slice(&draft);
-            let target_logits =
-                model.forward(ctx, stream, &mut active.lane_state, &verify_in, ablate)?;
+            let (target_logits, tap_out) = if model.drafter.is_some() {
+                let tap = model.forward_tapped(
+                    ctx,
+                    stream,
+                    &mut active.lane_state,
+                    &verify_in,
+                    ablate,
+                )?;
+                (tap.logits.clone(), Some(tap))
+            } else {
+                (
+                    model.forward(ctx, stream, &mut active.lane_state, &verify_in, ablate)?,
+                    None,
+                )
+            };
             let seed = active.req.sampling.seed ^ (active.generated.len() as u64);
             let dec = verify_draft_chain(
                 &target_logits,
                 vocab,
                 &draft,
-                None,
+                draft_probs.as_deref(),
                 &active.req.sampling,
                 &full_hist,
                 seed,
@@ -263,20 +305,44 @@ pub fn decode_one_lane(
                 st.spec_accepted_tokens += dec.drafts_accepted as u64;
             }
             let ones = vec![1.0f32; draft.len()];
-            calibration.observe(&ones, draft.len(), dec.drafts_accepted, 0.2);
+            let obs_p = draft_probs.as_deref().unwrap_or(&ones);
+            calibration.observe(obs_p, draft.len(), dec.drafts_accepted, 0.2);
 
-            if dec.drafts_accepted < draft.len() {
+            let commit = planned_emit_count(active, &dec.accepted_tokens);
+            if commit < verify_in.len() {
                 if let Some(gs) = &gdn_snap {
-                    active.lane_state.restore_snapshot(stream, gs)?;
-                    let replay = &verify_in[..1 + dec.drafts_accepted];
-                    let _ = model.forward(ctx, stream, &mut active.lane_state, replay, ablate)?;
+                    active.lane_state.restore_snapshot(ctx, stream, gs)?;
+                    let _ = model.forward_and_ingest(
+                        ctx,
+                        stream,
+                        &mut active.lane_state,
+                        &verify_in[..commit],
+                        ablate,
+                    )?;
                 } else {
-                    active
-                        .lane_state
-                        .truncate_len(pre_len + 1 + dec.drafts_accepted);
+                    active.lane_state.truncate_len(pre_len + commit);
+                    if let Some(tp) = &tap_out {
+                        model.ingest_drafter_prefix(
+                            ctx,
+                            stream,
+                            &mut active.lane_state,
+                            &verify_in,
+                            tp,
+                            commit,
+                        )?;
+                    }
                 }
+            } else if let Some(tp) = &tap_out {
+                model.ingest_drafter_prefix(
+                    ctx,
+                    stream,
+                    &mut active.lane_state,
+                    &verify_in,
+                    tp,
+                    commit,
+                )?;
             }
-            for (tok, lp) in dec.accepted_tokens {
+            for &(tok, lp) in &dec.accepted_tokens[..commit] {
                 if commit_token(active, tok, lp) {
                     active.sched.state = RequestSlotState::Finished;
                     return Ok(());
@@ -285,7 +351,8 @@ pub fn decode_one_lane(
             return Ok(());
         }
 
-        let logits = model.forward(ctx, stream, &mut active.lane_state, &[last_tok], ablate)?;
+        let logits =
+            model.forward_and_ingest(ctx, stream, &mut active.lane_state, &[last_tok], ablate)?;
         active.pending_logits = Some(logits);
     }
 
@@ -314,9 +381,50 @@ pub fn decode_one_lane(
     Ok(())
 }
 
+fn stop_triggered(
+    req: &GenerationRequest,
+    grammar: Option<&GrammarSession>,
+    generated: &[i32],
+    tok: i32,
+) -> bool {
+    let is_eos = !req.stop.ignore_eos && req.stop.eos_tokens.contains(&tok);
+    let stopped_seq = req
+        .stop
+        .stop_sequences
+        .iter()
+        .any(|seq| !seq.is_empty() && generated.ends_with(seq));
+    let reached_len = generated.len() >= req.max_tokens as usize;
+    let grammar_done = grammar.is_some_and(|s| s.is_complete() && is_eos);
+    is_eos || stopped_seq || reached_len || grammar_done
+}
+
+fn count_commit_until_stop(
+    req: &GenerationRequest,
+    grammar: Option<&GrammarSession>,
+    prev_generated: &[i32],
+    accepted: &[(i32, f32)],
+) -> usize {
+    let mut sim = prev_generated.to_vec();
+    for (idx, &(tok, _)) in accepted.iter().enumerate() {
+        sim.push(tok);
+        if stop_triggered(req, grammar, &sim, tok) {
+            return idx + 1;
+        }
+    }
+    accepted.len()
+}
+
+fn planned_emit_count(active: &ActiveLane, accepted: &[(i32, f32)]) -> usize {
+    count_commit_until_stop(
+        &active.req,
+        active.grammar.as_ref().map(|(s, _)| s),
+        &active.generated,
+        accepted,
+    )
+}
+
 fn commit_token(active: &mut ActiveLane, tok: i32, lp: f32) -> bool {
     let step_idx = active.generated.len() as u32;
-    let is_eos = !active.req.stop.ignore_eos && active.req.stop.eos_tokens.contains(&tok);
     active.generated.push(tok);
     active.logprobs.push(lp);
     if let Some(cb) = active.on_token.as_mut() {
@@ -326,16 +434,34 @@ fn commit_token(active: &mut ActiveLane, tok: i32, lp: f32) -> bool {
             step_index: step_idx,
         });
     }
-    let stopped_seq = active
-        .req
-        .stop
-        .stop_sequences
-        .iter()
-        .any(|seq| !seq.is_empty() && active.generated.ends_with(seq));
-    let reached_len = active.generated.len() >= active.req.max_tokens as usize;
-    let grammar_done = active
-        .grammar
-        .as_ref()
-        .is_some_and(|(s, _)| s.is_complete() && is_eos);
-    is_eos || stopped_seq || reached_len || grammar_done
+    stop_triggered(
+        &active.req,
+        active.grammar.as_ref().map(|(s, _)| s),
+        &active.generated,
+        tok,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_commit_until_stop;
+    use crate::types::GenerationRequest;
+
+    #[test]
+    fn speculative_early_stop_truncates_commit_count() {
+        let accepted = [(10, -0.1), (2, -0.2), (30, -0.3)];
+        let mut req_eos = GenerationRequest::greedy(vec![1, 2, 3], 10);
+        req_eos.stop.eos_tokens = vec![2];
+        assert_eq!(count_commit_until_stop(&req_eos, None, &[7], &accepted), 2);
+
+        let mut req_seq = GenerationRequest::greedy(vec![1, 2, 3], 10);
+        req_seq.stop.stop_sequences = vec![vec![7, 10]];
+        assert_eq!(count_commit_until_stop(&req_seq, None, &[7], &accepted), 1);
+
+        let req_len = GenerationRequest::greedy(vec![1, 2, 3], 3);
+        assert_eq!(
+            count_commit_until_stop(&req_len, None, &[7, 8], &accepted),
+            1
+        );
+    }
 }

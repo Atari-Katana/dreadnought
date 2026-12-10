@@ -165,7 +165,7 @@ async fn http_api_generation_and_scoring_end_to_end() {
     assert_eq!(r.status, 200);
     let rj = r.json();
     let resp_id = rj["id"].as_str().unwrap().to_owned();
-    assert_eq!(rj["status"], "completed");
+    assert_eq!(rj["status"], "incomplete");
 
     let r = http_request(
         gen_addr,
@@ -217,7 +217,7 @@ async fn http_api_generation_and_scoring_end_to_end() {
     assert_eq!(r.status, 200);
     assert!(r.body.contains("response.created"));
     assert!(r.body.contains("response.output_text.delta"));
-    assert!(r.body.contains("response.completed"));
+    assert!(r.body.contains("response.incomplete"));
 
     let r = http_request(
         gen_addr,

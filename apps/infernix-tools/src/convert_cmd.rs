@@ -3,20 +3,30 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use half::bf16;
-use infernix_artifact::safetensors::{SafetensorsDType, SafetensorsFile};
+use infernix_artifact::safetensors::SafetensorsFile;
 use infernix_artifact::writer::{ArtifactWriteOptions, ArtifactWriter, ObjectWriteSpec};
-use infernix_core::weight::{QType, QuantLayout};
 use infernix_product::logging::format_pretty_bytes;
 use infernix_runtime::engine::Engine;
 use infernix_runtime::types::{EngineOptions, KvCapacityPolicy};
 use serde_json::{Map, Value, json};
 
+use crate::quantize::{TargetDType, convert_tensor, plan_tensor_spec};
+
 pub fn cmd_convert_safetensors(
     input_dir: &Path,
     output: &Path,
     shard_mib: Option<u64>,
+    target: TargetDType,
 ) -> Result<(), String> {
+    let max_file_bytes = match shard_mib {
+        Some(0) => return Err("--shard-mib must be > 0".into()),
+        Some(mib) => Some(
+            mib.checked_mul(1u64 << 20)
+                .ok_or("--shard-mib overflows u64")?,
+        ),
+        None => None,
+    };
+
     let cfg_path = input_dir.join("config.json");
     let cfg_raw = fs::read_to_string(&cfg_path)
         .map_err(|e| format!("failed to read '{}': {e}", cfg_path.display()))?;
@@ -37,35 +47,36 @@ pub fn cmd_convert_safetensors(
         ));
     }
 
+    // Pass 1: plan object directory and bindings from headers without buffering tensor data.
     let mut specs = Vec::new();
     let mut bindings = Map::new();
-    let mut payloads: Vec<(String, Vec<u8>)> = Vec::new();
-
+    let mut tensor_count = 0usize;
     for st_path in &st_paths {
         let sf = SafetensorsFile::open(st_path)
             .map_err(|e| format!("failed reading '{}': {e}", st_path.display()))?;
         for (name, t) in sf.tensors() {
-            let (qtype, raw) = convert_tensor_payload(&sf, name, t.dtype)?;
+            let (qtype, layout) = plan_tensor_spec(name, t, target)?;
             specs.push(ObjectWriteSpec::Tensor {
                 id: name.clone(),
                 shape: t.shape.clone(),
                 format: qtype,
-                layout: QuantLayout::Contiguous,
+                layout,
             });
             bindings.insert(name.clone(), json!({ "object": name }));
-            payloads.push((name.clone(), raw));
+            tensor_count += 1;
         }
     }
 
     let tok_path = input_dir.join("tokenizer.json");
-    if tok_path.is_file() {
-        let tok_bytes = fs::read(&tok_path)
-            .map_err(|e| format!("failed reading '{}': {e}", tok_path.display()))?;
+    let has_tok = tok_path.is_file();
+    if has_tok {
+        let tok_len = fs::metadata(&tok_path)
+            .map_err(|e| format!("failed reading '{}': {e}", tok_path.display()))?
+            .len();
         specs.push(ObjectWriteSpec::Resource {
             id: "text/tokenizer.json".into(),
-            bytes: tok_bytes.len() as u64,
+            bytes: tok_len,
         });
-        payloads.push(("text/tokenizer.json".into(), tok_bytes));
     }
 
     let mut components = Map::new();
@@ -75,16 +86,29 @@ pub fn cmd_convert_safetensors(
         bindings,
         ..ArtifactWriteOptions::default()
     };
-    if let Some(mib) = shard_mib {
-        opts.max_file_bytes = (mib.max(1)) << 20;
+    if let Some(bytes) = max_file_bytes {
+        opts.max_file_bytes = bytes;
     }
 
+    // Pass 2: stream converted/quantized payloads one tensor at a time.
     let mut writer = ArtifactWriter::create(output, &specs, opts)
         .map_err(|e| format!("ArtifactWriter::create failed: {e}"))?;
-    for (id, data) in &payloads {
+    for st_path in &st_paths {
+        let sf = SafetensorsFile::open(st_path)
+            .map_err(|e| format!("failed reading '{}': {e}", st_path.display()))?;
+        for (name, t) in sf.tensors() {
+            let (_, _, raw) = convert_tensor(&sf, name, t, target)?;
+            writer
+                .write_object(name, &raw)
+                .map_err(|e| format!("write_object '{name}' failed: {e}"))?;
+        }
+    }
+    if has_tok {
+        let tok_bytes = fs::read(&tok_path)
+            .map_err(|e| format!("failed reading '{}': {e}", tok_path.display()))?;
         writer
-            .write_object(id, data)
-            .map_err(|e| format!("write_object '{id}' failed: {e}"))?;
+            .write_object("text/tokenizer.json", &tok_bytes)
+            .map_err(|e| format!("write_object 'text/tokenizer.json' failed: {e}"))?;
     }
     writer
         .finish()
@@ -92,33 +116,11 @@ pub fn cmd_convert_safetensors(
 
     println!(
         "converted {} tensors from {} -> {}",
-        payloads.len(),
+        tensor_count,
         input_dir.display(),
         output.display()
     );
     Ok(())
-}
-
-fn convert_tensor_payload(
-    sf: &SafetensorsFile,
-    name: &str,
-    dtype: SafetensorsDType,
-) -> Result<(QType, Vec<u8>), String> {
-    match dtype {
-        SafetensorsDType::BF16 => Ok((QType::Bf16, sf.read_raw(name).map_err(|e| e.to_string())?)),
-        SafetensorsDType::F32 => Ok((QType::Fp32, sf.read_raw(name).map_err(|e| e.to_string())?)),
-        SafetensorsDType::F16 | SafetensorsDType::F64 => {
-            let vals = sf.read_f32(name).map_err(|e| e.to_string())?;
-            let mut out = Vec::with_capacity(vals.len() * 2);
-            for v in vals {
-                out.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
-            }
-            Ok((QType::Bf16, out))
-        }
-        other => Err(format!(
-            "tensor '{name}': dtype {other:?} conversion to v3 not supported in convert-safetensors"
-        )),
-    }
 }
 
 pub fn cmd_gen_config(artifact: &Path, out_path: &Path, device: i32) -> Result<(), String> {

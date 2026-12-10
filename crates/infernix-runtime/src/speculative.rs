@@ -118,7 +118,7 @@ pub fn pair_draft_width(
 }
 
 /// Resolves `--spec auto` matching the reference selection matrix in `include/infernix/types.h`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AvailableDrafters {
     pub has_mtp: bool,
     pub has_dflash: bool,
@@ -127,6 +127,27 @@ pub struct AvailableDrafters {
     pub has_dspark: bool,
     pub has_dspine: bool,
     pub offloaded_experts: bool,
+}
+
+impl AvailableDrafters {
+    pub fn has_neural_drafter(&self) -> bool {
+        self.has_mtp
+            || self.has_dflash
+            || self.has_dflash2_bundled
+            || self.has_dflash2_external
+            || self.has_dspark
+            || self.has_dspine
+    }
+}
+
+/// Chooses calibrated neural draft steps bounded by model block/MTP cap and remaining tokens.
+pub fn calibrated_neural_steps(cal: &DraftCalibration, max_steps: usize, rem_gen: usize) -> usize {
+    let cap = max_steps.min(rem_gen.saturating_sub(1));
+    if cap == 0 {
+        return 0;
+    }
+    let ones = vec![1.0f32; cap];
+    calibrated_draft_length(cal, &ones, cap, 0.15, 0.25, 1.0)
 }
 
 pub fn resolve_speculative_backend(
@@ -141,8 +162,6 @@ pub fn resolve_speculative_backend(
             Architecture::Qwen4 => {
                 if opts.draft_model.is_some() && avail.has_dflash2_external {
                     SpeculativeBackend::DFlash2
-                } else if avail.has_mtp {
-                    SpeculativeBackend::Mtp
                 } else {
                     SpeculativeBackend::None
                 }
@@ -169,8 +188,6 @@ pub fn resolve_speculative_backend(
                     SpeculativeBackend::DFlash2
                 } else if avail.has_mtp {
                     SpeculativeBackend::Mtp
-                } else if avail.has_dflash {
-                    SpeculativeBackend::DFlash
                 } else if opts.draft_model.is_some() && avail.has_dspine {
                     SpeculativeBackend::DSpine
                 } else {
@@ -372,9 +389,15 @@ pub fn verify_draft_chain(
                 }
                 let pick_u = uniform_01(splitmix64(seed_base ^ 0x9E37_79B9_u64 ^ (i as u64)));
                 let mut acc = 0.0;
-                let mut chosen = (probs[0].0, probs[0].1);
+                let mut chosen = rem
+                    .iter()
+                    .rfind(|&&(_, _, d)| d > 0.0)
+                    .map_or((probs[0].0, probs[0].1), |&(tid, rl, _)| (tid, rl));
                 if rsum > 0.0 {
                     for &(tid, rl, d) in &rem {
+                        if d <= 0.0 {
+                            continue;
+                        }
                         acc += d / rsum;
                         if pick_u <= acc {
                             chosen = (tid, rl);
@@ -408,4 +431,59 @@ pub fn verify_draft_chain(
         drafts_accepted,
         total_emitted: k + 1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_selection_and_residual_fallback() {
+        let opts = SpeculativeOptions {
+            backend_auto: true,
+            ..Default::default()
+        };
+        let q4 = AvailableDrafters {
+            has_mtp: true,
+            ..Default::default()
+        };
+        let q35 = AvailableDrafters {
+            has_dflash: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_speculative_backend(Architecture::Qwen4, &opts, q4).0,
+            SpeculativeBackend::None
+        );
+        assert_eq!(
+            resolve_speculative_backend(Architecture::Qwen3_5, &opts, q35).0,
+            SpeculativeBackend::None
+        );
+
+        let logits = [0.0f32, -30.0, 2.0, -30.0, 0.0, 0.0, 0.0, 0.0];
+        let params = ResolvedSamplingParameters {
+            temperature: 1.0,
+            ..Default::default()
+        };
+        let mut saw_reject = false;
+        for seed in 0..32u64 {
+            let dec = verify_draft_chain(
+                &logits,
+                4,
+                &[0],
+                Some(&[1.0]),
+                &params,
+                &[],
+                seed,
+                None,
+                None,
+            )
+            .unwrap();
+            if dec.drafts_accepted == 0 {
+                saw_reject = true;
+                assert_eq!(dec.accepted_tokens[0].0, 2);
+            }
+        }
+        assert!(saw_reject);
+    }
 }

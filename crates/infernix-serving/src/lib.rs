@@ -3,6 +3,7 @@
 
 pub mod anthropic_messages;
 pub mod auth_cors;
+pub mod citations;
 pub mod decide;
 pub mod error;
 pub mod metrics;
@@ -12,3 +13,5 @@ pub mod prompt_bridge;
 pub mod responses_store;
 pub mod score_route;
 pub mod server;
+pub mod tool_calls;
+pub mod tool_search;

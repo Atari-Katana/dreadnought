@@ -4,6 +4,7 @@
 mod bench_cmd;
 mod convert_cmd;
 mod inspect_cmd;
+mod quantize;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,6 +12,7 @@ use std::process::ExitCode;
 use bench_cmd::{cmd_bench_gpu, cmd_digest};
 use convert_cmd::{cmd_convert_safetensors, cmd_gen_config};
 use inspect_cmd::{cmd_inspect, cmd_validate};
+use quantize::TargetDType;
 
 fn usage(argv0: &str) -> String {
     format!(
@@ -18,7 +20,7 @@ fn usage(argv0: &str) -> String {
          subcommands:\n  \
            inspect <artifact.infernix> [--json]\n  \
            validate <artifact.infernix>\n  \
-           convert-safetensors --input-dir DIR --output OUT.infernix [--shard-mib N]\n  \
+           convert-safetensors --input-dir DIR --output OUT.infernix [--shard-mib N] [--dtype bf16|fp32|fp8|q8|q4|nvfp4]\n  \
            gen-config <artifact.infernix> --out FILE.toml [--device N]\n  \
            bench-gpu [--device N] [--m M] [--n N] [--k K] [--iters N]\n  \
            digest <artifact.infernix> [--prompt TEXT] [--max-new N] [--device N]\n  \
@@ -61,15 +63,16 @@ fn run() -> Result<(), String> {
             cmd_inspect(&art, json_out)
         }
         "validate" => {
-            let art = rest
-                .first()
-                .ok_or("validate requires <artifact.infernix>")?;
-            cmd_validate(&PathBuf::from(art))
+            if rest.len() != 1 || rest[0].starts_with('-') {
+                return Err("validate expects exactly <artifact.infernix>".into());
+            }
+            cmd_validate(&PathBuf::from(&rest[0]))
         }
         "convert-safetensors" => {
             let mut input_dir = PathBuf::new();
             let mut output = PathBuf::new();
             let mut shard_mib: Option<u64> = None;
+            let mut dtype = TargetDType::Auto;
             let mut i = 0usize;
             while i < rest.len() {
                 let next = |idx: &mut usize| -> Result<String, String> {
@@ -80,8 +83,13 @@ fn run() -> Result<(), String> {
                     "--input-dir" => input_dir = PathBuf::from(next(&mut i)?),
                     "--output" => output = PathBuf::from(next(&mut i)?),
                     "--shard-mib" => {
-                        shard_mib = Some(next(&mut i)?.parse().map_err(|_| "invalid --shard-mib")?);
+                        let mib: u64 = next(&mut i)?.parse().map_err(|_| "invalid --shard-mib")?;
+                        if mib == 0 || mib.checked_mul(1u64 << 20).is_none() {
+                            return Err("--shard-mib must be >= 1 without byte overflow".into());
+                        }
+                        shard_mib = Some(mib);
                     }
+                    "--dtype" => dtype = TargetDType::parse(&next(&mut i)?)?,
                     other => return Err(format!("unknown convert-safetensors option '{other}'")),
                 }
                 i += 1;
@@ -89,7 +97,7 @@ fn run() -> Result<(), String> {
             if input_dir.as_os_str().is_empty() || output.as_os_str().is_empty() {
                 return Err("convert-safetensors requires --input-dir DIR and --output OUT".into());
             }
-            cmd_convert_safetensors(&input_dir, &output, shard_mib)
+            cmd_convert_safetensors(&input_dir, &output, shard_mib, dtype)
         }
         "gen-config" => {
             let mut art = PathBuf::new();

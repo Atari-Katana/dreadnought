@@ -3,6 +3,14 @@
 
 pub mod ablate;
 pub mod config_json;
+pub mod drafter_block;
+pub mod drafter_config;
+pub mod drafter_forward;
+pub mod drafter_kernels;
+pub mod drafter_tail;
+pub mod drafter_taps;
+pub mod drafter_taps_ext;
+pub mod drafter_weights;
 pub mod error;
 pub mod gdn_layer;
 pub mod gpu_exec;
