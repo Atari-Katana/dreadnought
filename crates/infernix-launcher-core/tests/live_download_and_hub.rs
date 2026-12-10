@@ -187,8 +187,9 @@ async fn live_github_release_and_hf_hub_probe() {
 
     let catalog = builtin_catalog();
     assert!(!catalog.is_empty(), "builtin catalog must be non-empty");
+    let hf_token = std::env::var("HF_TOKEN").unwrap_or_default();
     for repo in [catalog[0].repo, "hf-internal-testing/tiny-random-gpt2"] {
-        match hf_list_files(&client, repo, "").await {
+        match hf_list_files(&client, repo, &hf_token).await {
             Ok(listing) => {
                 assert_eq!(listing.repo, repo);
                 assert_eq!(listing.revision, "main");

@@ -128,15 +128,16 @@ impl LauncherApp {
         if !configured.is_empty() {
             return Ok(PathBuf::from(configured));
         }
+        let exe_name = format!("infernix-serve{}", std::env::consts::EXE_SUFFIX);
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
-            let sibling = dir.join("infernix-serve");
+            let sibling = dir.join(&exe_name);
             if sibling.is_file() {
                 return Ok(sibling);
             }
         }
-        Ok(PathBuf::from("infernix-serve"))
+        Ok(PathBuf::from(exe_name))
     }
 
     pub fn ui_index_html(&self) -> Option<String> {

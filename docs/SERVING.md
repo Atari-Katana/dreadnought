@@ -37,7 +37,7 @@ prefix_reuse = "on"
 | `GET /slots` (`?fail_on_no_slot=1`) | If `--api-key` set | Per-lane slot status array |
 | `GET /v1/models`, `/v1/models/{id}` | If `--api-key` set | Served model metadata (Note: all `/v1/*` routes are also mirrored under `/v1/v1/*`; `/v1/models` includes `max_model_len` & `architecture`) |
 | `POST /v1/chat/completions` | If `--api-key` set | OpenAI Chat Completions (sync + SSE + constraints + tool calls + `ToolLoopGuard`) |
-| `POST/GET/DELETE /v1/responses*` | If `--api-key` set | OpenAI Responses API + bounded store + cancel + compact (returns extracted items verbatim) + tool calls + WS 426 |
+| `POST/GET/DELETE /v1/responses*` | If `--api-key` set | OpenAI Responses API + bounded store + cancel + real GPU `Engine`-backed `compact` + tool calls + WS 426 |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | If `--api-key` set | Anthropic Messages API (sync + SSE + `request-id` + tool use + deferred tool search + citations) |
 | `POST /v1/decide`, `/v1/systemone` | If `--api-key` set | Single-step option probability evaluation (dispatches decision priority) |
 | `POST /v1/score` | If `--api-key` set | Causal NLL & perplexity (requires `--causal-scoring`) |

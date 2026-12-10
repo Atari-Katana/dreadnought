@@ -211,20 +211,34 @@ pub fn hc_gates_bf16(
             "hc_gates_bf16: zero dimension".into(),
         ));
     }
+    let z_cols = if inject_out_f32.is_some() {
+        rank.checked_add(n_streams)
+            .ok_or_else(|| OpsError::InvalidShape("hc_gates_bf16 rank+n_streams overflow".into()))?
+    } else {
+        rank
+    };
     let total = tokens
-        .checked_mul(rank + n_streams)
+        .checked_mul(z_cols)
         .ok_or_else(|| OpsError::InvalidShape("hc_gates_bf16 overflow".into()))?;
-    let (mut t_u32, mut r_u32, mut s_u32) = (tokens as u32, rank as u32, n_streams as u32);
+    let mut t_u32 =
+        u32::try_from(tokens).map_err(|_| OpsError::InvalidShape("tokens overflows u32".into()))?;
+    let mut r_u32 =
+        u32::try_from(rank).map_err(|_| OpsError::InvalidShape("rank overflows u32".into()))?;
+    let mut s_u32 = u32::try_from(n_streams)
+        .map_err(|_| OpsError::InvalidShape("n_streams overflows u32".into()))?;
+    let mut zc_u32 =
+        u32::try_from(z_cols).map_err(|_| OpsError::InvalidShape("z_cols overflows u32".into()))?;
     let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
     let func = module.function("hc_gates_bf16_kernel")?;
     let (mut pz, mut pm, mut pi) = (z_bf16, mix_out_bf16, inject_out_f32.unwrap_or(0));
-    let mut params: [*mut c_void; 6] = [
+    let mut params: [*mut c_void; 7] = [
         (&mut pz as *mut CUdeviceptr).cast(),
         (&mut pm as *mut CUdeviceptr).cast(),
         (&mut pi as *mut CUdeviceptr).cast(),
         (&mut t_u32 as *mut u32).cast(),
         (&mut r_u32 as *mut u32).cast(),
         (&mut s_u32 as *mut u32).cast(),
+        (&mut zc_u32 as *mut u32).cast(),
     ];
     // SAFETY: Valid HC gate tensors on device.
     unsafe {

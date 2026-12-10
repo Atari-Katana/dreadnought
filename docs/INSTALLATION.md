@@ -20,7 +20,7 @@ Ensure `$HOME/.local/bin` (or `$PREFIX/bin`) is on `PATH`.
 
 ## Windows Packaging
 
-> **Current Windows Build Blocker**: Windows native compilation is currently blocked by POSIX `libc`/`O_DIRECT` calls in `crates/infernix-core/src/direct_io.rs` and several secondary Linux `/proc/*` runtime gaps (see [docs/KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)). The packaging script below is ready once Windows I/O portability is implemented.
+> **Windows Cross-Compilation Status**: All 16 crates/apps now pass `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` via `direct_io_win.rs` and `#[cfg(windows)]` Win32 backends (execution on a native Windows GPU host has not yet been run; see [docs/KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md)).
 
 Run the PowerShell release bundler from a Windows developer shell with Rust and Node.js installed:
 

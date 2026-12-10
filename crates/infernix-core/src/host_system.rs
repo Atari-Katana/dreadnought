@@ -1,6 +1,7 @@
 //! Host CPU, RAM, cgroup, WSL, and CUDA VRAM budget inspection.
 
 use std::fs;
+#[cfg(not(windows))]
 use std::path::Path;
 
 use crate::cuda::CudaContext;
@@ -48,6 +49,7 @@ pub fn host_is_wsl() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(not(windows))]
 fn parse_kib_field(contents: &str, key: &str) -> Option<u64> {
     for line in contents.lines() {
         let Some(rest) = line.strip_prefix(key) else {
@@ -61,6 +63,7 @@ fn parse_kib_field(contents: &str, key: &str) -> Option<u64> {
     None
 }
 
+#[cfg(not(windows))]
 fn read_cgroup_remaining_bytes(resident: u64) -> Option<u64> {
     let cgroup_rel = fs::read_to_string("/proc/self/cgroup").ok()?;
     let rel = cgroup_rel
@@ -91,7 +94,8 @@ fn read_cgroup_remaining_bytes(resident: u64) -> Option<u64> {
     None
 }
 
-/// Captures a snapshot of host physical memory, swap, cgroup caps, and process RSS.
+/// Captures a snapshot of host physical memory, swap/commit limits, and process RSS.
+#[cfg(not(windows))]
 pub fn host_memory_snapshot() -> CoreResult<HostMemorySnapshot> {
     let meminfo = fs::read_to_string("/proc/meminfo").map_err(CoreError::Io)?;
     let total_physical = parse_kib_field(&meminfo, "MemTotal:").unwrap_or(0);
@@ -113,6 +117,101 @@ pub fn host_memory_snapshot() -> CoreResult<HostMemorySnapshot> {
         available_commit: available_physical.saturating_add(swap_free),
         process_private: rss,
         process_resident: rss,
+    })
+}
+
+/// Captures a snapshot of host physical memory, commit limit, and process working set on Windows.
+#[cfg(windows)]
+pub fn host_memory_snapshot() -> CoreResult<HostMemorySnapshot> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut status = MemoryStatusEx {
+        dw_length: size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status.dw_length` is initialized to the exact struct size.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return Err(CoreError::Io(std::io::Error::last_os_error()));
+    }
+
+    let mut pmc = ProcessMemoryCounters {
+        cb: size_of::<ProcessMemoryCounters>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle and `pmc.cb` is exact.
+    let pmc_ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc,
+            size_of::<ProcessMemoryCounters>() as u32,
+        )
+    };
+    let (process_private, process_resident) = if pmc_ok != 0 {
+        (pmc.pagefile_usage as u64, pmc.working_set_size as u64)
+    } else {
+        (0, 0)
+    };
+
+    Ok(HostMemorySnapshot {
+        total_physical: status.ull_total_phys,
+        available_physical: status.ull_avail_phys,
+        available_commit: status.ull_avail_page_file,
+        process_private,
+        process_resident,
     })
 }
 

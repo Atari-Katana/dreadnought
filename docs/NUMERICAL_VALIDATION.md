@@ -15,6 +15,8 @@ All mathematical operations executed on GPU via `infernix-ops`, model/drafter fo
 - **`ops_linear_tiled.rs`** (3/3 tests passing on RTX 5060 Ti):
   - Inline PTX `mma.sync.aligned.m16n8k16` BF16 Tensor Core GEMM (`linear_bf16_tiled_kernel`) validated across 175 shapes (`M` in `[1..64]`, `N` in `[8..512]`, `K` in `[16..1024]`) plus tiny/unaligned shapes (`N < 8`, `K < 16`, odd `K`, `+2B`/`+4B` non-16B-aligned pointers) vs FP64 oracle: `max_abs_f32=0.000e0`, `max_rel_f32=0.000e0`, `max_abs_bf16=4.844e-1`, `max_rel_bf16=3.891e-3`.
   - Timed `M=32, N=4096, K=4096` check: `50.82 us` (`21.13 TFLOPS`) vs `686.09 us` (`1.57 TFLOPS`) for `linear_row.cu` (`13.50x` speedup, `max_diff=0.000e0`).
+- **`ops_kv_quant.rs`**, **`ops_linear_tc_and_fused.rs`**, **`ops_mixer_ggml_lossless.rs`**:
+  - All 8 `KvCacheStorage` profiles (`kv_cache_append_quant` + `paged_softmax_attention_quant`), `M < 8` `linear_bf16_gemv_vec4`, quantized Tensor Core `linear_quant_tiled_tc` (`Fp8Row`, `Fp8G32E8M0`, `RowSplit`, `Nvfp4`), fused `linear_{add,pair,swiglu}`, fused mixer projections (`attn`/`gdn`/`hc`/`ple`), all 13 GGML block layouts (`ggml_linear_bf16` + `ggml_embed_bf16`), and bit-identical 0-ULP deterministic `lossless_{linear,attention,gated_delta_rule}` validated on RTX 5060 Ti vs independent FP64 CPU references.
 
 ## Model, Drafter & Quantization Numerical Checks
 

@@ -1,7 +1,8 @@
 //! Hardware telemetry sampler: GPU stats via `nvidia-smi` (with CUDA fallback),
-//! host RAM via `infernix_core::host_system`, and CPU load via `/proc/stat`.
+//! host RAM via `infernix_core::host_system`, and CPU load via `/proc/stat` or `GetSystemTimes`.
 
 use std::collections::VecDeque;
+#[cfg(not(windows))]
 use std::fs;
 use std::process::Command;
 
@@ -65,30 +66,76 @@ impl TelemetryCollector {
     }
 
     fn read_cpu_percent(&mut self) -> f32 {
-        let Ok(raw) = fs::read_to_string("/proc/stat") else {
-            return 0.0;
-        };
-        let Some(first) = raw.lines().next() else {
-            return 0.0;
-        };
-        let nums: Vec<u64> = first
-            .split_whitespace()
-            .skip(1)
-            .filter_map(|s| s.parse::<u64>().ok())
-            .collect();
-        if nums.len() < 4 {
-            return 0.0;
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            #[derive(Default, Clone, Copy)]
+            struct FileTime {
+                dw_low_date_time: u32,
+                dw_high_date_time: u32,
+            }
+            impl FileTime {
+                fn to_u64(self) -> u64 {
+                    (u64::from(self.dw_high_date_time) << 32) | u64::from(self.dw_low_date_time)
+                }
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetSystemTimes(
+                    lp_idle_time: *mut FileTime,
+                    lp_kernel_time: *mut FileTime,
+                    lp_user_time: *mut FileTime,
+                ) -> i32;
+            }
+            let (mut idle_ft, mut kernel_ft, mut user_ft) = (
+                FileTime::default(),
+                FileTime::default(),
+                FileTime::default(),
+            );
+            // SAFETY: Valid pointers to stack-allocated FILETIME structs.
+            if unsafe { GetSystemTimes(&mut idle_ft, &mut kernel_ft, &mut user_ft) } == 0 {
+                return 0.0;
+            }
+            let idle = idle_ft.to_u64();
+            // `kernel_ft` in GetSystemTimes includes `idle_ft`.
+            let total = kernel_ft.to_u64().saturating_add(user_ft.to_u64());
+            let d_total = total.saturating_sub(self.prev_cpu_total);
+            let d_idle = idle.saturating_sub(self.prev_cpu_idle);
+            self.prev_cpu_total = total;
+            self.prev_cpu_idle = idle;
+            if d_total == 0 {
+                0.0
+            } else {
+                ((d_total.saturating_sub(d_idle)) as f32 / d_total as f32) * 100.0
+            }
         }
-        let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
-        let total: u64 = nums.iter().sum();
-        let d_total = total.saturating_sub(self.prev_cpu_total);
-        let d_idle = idle.saturating_sub(self.prev_cpu_idle);
-        self.prev_cpu_total = total;
-        self.prev_cpu_idle = idle;
-        if d_total == 0 {
-            0.0
-        } else {
-            ((d_total.saturating_sub(d_idle)) as f32 / d_total as f32) * 100.0
+        #[cfg(not(windows))]
+        {
+            let Ok(raw) = fs::read_to_string("/proc/stat") else {
+                return 0.0;
+            };
+            let Some(first) = raw.lines().next() else {
+                return 0.0;
+            };
+            let nums: Vec<u64> = first
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|s| s.parse::<u64>().ok())
+                .collect();
+            if nums.len() < 4 {
+                return 0.0;
+            }
+            let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+            let total: u64 = nums.iter().sum();
+            let d_total = total.saturating_sub(self.prev_cpu_total);
+            let d_idle = idle.saturating_sub(self.prev_cpu_idle);
+            self.prev_cpu_total = total;
+            self.prev_cpu_idle = idle;
+            if d_total == 0 {
+                0.0
+            } else {
+                ((d_total.saturating_sub(d_idle)) as f32 / d_total as f32) * 100.0
+            }
         }
     }
 }

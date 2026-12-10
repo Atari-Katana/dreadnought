@@ -53,31 +53,57 @@ fn is_embedding(name: &str) -> bool {
         || lower.contains("wpe")
 }
 
-fn encode_dense_bf16(
-    sf: &SafetensorsFile,
-    name: &str,
-    dtype: SafetensorsDType,
-) -> Result<Vec<u8>, String> {
-    if dtype == SafetensorsDType::BF16 {
-        return sf.read_raw(name).map_err(|e| e.to_string());
+pub(crate) fn encode_f32_as_bf16_checked(name: &str, vals: &[f32]) -> Result<Vec<u8>, String> {
+    if !vals.iter().all(|v| v.is_finite()) {
+        return Err(format!("tensor '{name}' contains non-finite weight"));
     }
-    let vals = sf.read_f32(name).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(vals.len() * 2);
-    for v in vals {
+    for &v in vals {
         out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
     }
     Ok(out)
 }
 
+fn encode_dense_bf16(
+    sf: &SafetensorsFile,
+    src_name: &str,
+    dst_name: &str,
+    dtype: SafetensorsDType,
+) -> Result<Vec<u8>, String> {
+    if dtype == SafetensorsDType::BF16 {
+        let raw = sf.read_raw(src_name).map_err(|e| e.to_string())?;
+        if !raw
+            .chunks_exact(2)
+            .all(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])).is_finite())
+        {
+            return Err(format!("tensor '{dst_name}' contains non-finite weight"));
+        }
+        return Ok(raw);
+    }
+    let vals = sf.read_f32(src_name).map_err(|e| e.to_string())?;
+    encode_f32_as_bf16_checked(dst_name, &vals)
+}
+
 fn encode_dense_fp32(
     sf: &SafetensorsFile,
-    name: &str,
+    src_name: &str,
+    dst_name: &str,
     dtype: SafetensorsDType,
 ) -> Result<Vec<u8>, String> {
     if dtype == SafetensorsDType::F32 {
-        return sf.read_raw(name).map_err(|e| e.to_string());
+        let raw = sf.read_raw(src_name).map_err(|e| e.to_string())?;
+        if !raw
+            .chunks_exact(4)
+            .all(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite())
+        {
+            return Err(format!("tensor '{dst_name}' contains non-finite weight"));
+        }
+        return Ok(raw);
     }
-    let vals = sf.read_f32(name).map_err(|e| e.to_string())?;
+    let vals = sf.read_f32(src_name).map_err(|e| e.to_string())?;
+    if !vals.iter().all(|v| v.is_finite()) {
+        return Err(format!("tensor '{dst_name}' contains non-finite weight"));
+    }
     let mut out = Vec::with_capacity(vals.len() * 4);
     for v in vals {
         out.extend_from_slice(&v.to_le_bytes());
@@ -278,11 +304,20 @@ pub fn plan_tensor_spec(
         (QType::Bf16, QuantLayout::Contiguous)
     };
     match target {
-        TargetDType::Auto => Ok(dense),
+        TargetDType::Auto => {
+            if is_embedding(name) {
+                Ok((QType::Bf16, QuantLayout::Contiguous))
+            } else {
+                Ok(dense)
+            }
+        }
         TargetDType::Bf16 => Ok((QType::Bf16, QuantLayout::Contiguous)),
         TargetDType::Fp32 => Ok((QType::Fp32, QuantLayout::Contiguous)),
         TargetDType::Fp8 | TargetDType::Q8 | TargetDType::Q4 | TargetDType::Nvfp4 => {
-            if t.shape.len() != 2 || is_embedding(name) {
+            if is_embedding(name) {
+                return Ok((QType::Bf16, QuantLayout::Contiguous));
+            }
+            if t.shape.len() != 2 {
                 return Ok(dense);
             }
             let (qtype, layout) = match target {
@@ -295,9 +330,66 @@ pub fn plan_tensor_spec(
             if weight_geometry(qtype, layout, &t.shape).is_ok() {
                 Ok((qtype, layout))
             } else {
-                Ok(dense)
+                Ok((QType::Bf16, QuantLayout::Contiguous))
             }
         }
+    }
+}
+
+pub(crate) fn quantize_f32_2d(
+    name: &str,
+    vals: &[f32],
+    n: u64,
+    k: u64,
+    qtype: QType,
+) -> Result<Vec<u8>, String> {
+    let expected = usize::try_from(n.saturating_mul(k))
+        .map_err(|_| format!("tensor '{name}': shape [{n}, {k}] overflows usize"))?;
+    if vals.len() != expected {
+        return Err(format!(
+            "tensor '{name}': element count {} != {n}*{k}",
+            vals.len()
+        ));
+    }
+    if !vals.iter().all(|v| v.is_finite()) {
+        return Err(format!("tensor '{name}' contains non-finite weight"));
+    }
+    match qtype {
+        QType::Bf16 => encode_f32_as_bf16_checked(name, vals),
+        QType::Fp32 => Ok(vals.iter().flat_map(|&v| v.to_le_bytes()).collect()),
+        QType::Fp8E4M3FnRowBf16 => quantize_fp8_row(vals, n, k),
+        QType::Q8G32Fp16 | QType::Q4G64Fp16 => quantize_row_split(vals, n, k, qtype),
+        QType::Nvfp4Mul => quantize_nvfp4(vals, n, k),
+        other => Err(format!("tensor '{name}': unsupported qtype {other:?}")),
+    }
+}
+
+pub(crate) fn convert_tensor_planned(
+    sf: &SafetensorsFile,
+    src_name: &str,
+    dst_name: &str,
+    t: &SafetensorsTensor,
+    qtype: QType,
+    layout: QuantLayout,
+) -> Result<Vec<u8>, String> {
+    match (qtype, layout) {
+        (QType::Bf16, QuantLayout::Contiguous) => {
+            encode_dense_bf16(sf, src_name, dst_name, t.dtype)
+        }
+        (QType::Fp32, QuantLayout::Contiguous) => {
+            encode_dense_fp32(sf, src_name, dst_name, t.dtype)
+        }
+        (QType::Fp8E4M3FnRowBf16, QuantLayout::RowScale)
+        | (QType::Q8G32Fp16, QuantLayout::RowSplit)
+        | (QType::Q4G64Fp16, QuantLayout::RowSplit)
+        | (QType::Nvfp4Mul, QuantLayout::BlockScaleK16M128x4) => {
+            if t.shape.len() != 2 {
+                return Err(format!("tensor '{dst_name}': expected rank-2 shape"));
+            }
+            let vals = sf.read_f32(src_name).map_err(|e| e.to_string())?;
+            quantize_f32_2d(dst_name, &vals, t.shape[0], t.shape[1], qtype)
+        }
+        other => Err(format!("tensor '{dst_name}': unexpected plan {other:?}")),
     }
 }
 
@@ -308,26 +400,6 @@ pub fn convert_tensor(
     target: TargetDType,
 ) -> Result<(QType, QuantLayout, Vec<u8>), String> {
     let (qtype, layout) = plan_tensor_spec(name, t, target)?;
-    let payload = match (qtype, layout) {
-        (QType::Bf16, QuantLayout::Contiguous) => encode_dense_bf16(sf, name, t.dtype)?,
-        (QType::Fp32, QuantLayout::Contiguous) => encode_dense_fp32(sf, name, t.dtype)?,
-        (QType::Fp8E4M3FnRowBf16, QuantLayout::RowScale)
-        | (QType::Q8G32Fp16, QuantLayout::RowSplit)
-        | (QType::Q4G64Fp16, QuantLayout::RowSplit)
-        | (QType::Nvfp4Mul, QuantLayout::BlockScaleK16M128x4) => {
-            let vals = sf.read_f32(name).map_err(|e| e.to_string())?;
-            if !vals.iter().all(|v| v.is_finite()) {
-                return Err(format!("tensor '{name}' contains non-finite weight"));
-            }
-            let (n, k) = (t.shape[0], t.shape[1]);
-            match qtype {
-                QType::Fp8E4M3FnRowBf16 => quantize_fp8_row(&vals, n, k)?,
-                QType::Q8G32Fp16 | QType::Q4G64Fp16 => quantize_row_split(&vals, n, k, qtype)?,
-                QType::Nvfp4Mul => quantize_nvfp4(&vals, n, k)?,
-                _ => unreachable!(),
-            }
-        }
-        other => return Err(format!("tensor '{name}': unexpected plan {other:?}")),
-    };
+    let payload = convert_tensor_planned(sf, name, name, t, qtype, layout)?;
     Ok((qtype, layout, payload))
 }

@@ -211,10 +211,19 @@ impl Supervisor {
                     libc::kill(pid as libc::pid_t, libc::SIGTERM);
                 }
             }
-            let wait_dur = Duration::from_secs(u64::from(stop_timeout_s.max(1)));
-            if tokio::time::timeout(wait_dur, child.wait()).await.is_err() {
+            #[cfg(windows)]
+            {
+                let _ = stop_timeout_s;
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+            }
+            #[cfg(not(windows))]
+            {
+                let wait_dur = Duration::from_secs(u64::from(stop_timeout_s.max(1)));
+                if tokio::time::timeout(wait_dur, child.wait()).await.is_err() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                }
             }
         }
         let mut s = self.snapshot.lock().unwrap();

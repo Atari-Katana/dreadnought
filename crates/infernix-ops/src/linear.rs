@@ -77,12 +77,13 @@ pub fn linear(
     let mut out_f32 = i32::from(out_dtype == LinearOutDType::F32);
     let (mut px, mut pw, mut po) = (x_bf16, weight_ptr, y_out);
 
+    let use_quant_tc = m_rows >= TILED_MIN_M
+        && ctx.info().cc_major >= 8
+        && m_u32.div_ceil(TILED_BM) <= u32::from(u16::MAX);
+
     match (geom.layout, geom.format) {
         (QuantLayout::Contiguous, QType::Bf16) => {
-            if m_rows >= TILED_MIN_M
-                && ctx.info().cc_major >= 8
-                && m_u32.div_ceil(TILED_BM) <= u32::from(u16::MAX)
-            {
+            if use_quant_tc {
                 let module = cache.get_or_compile(ctx, TILED_MOD, TILED_SRC)?;
                 let func = module.function("linear_bf16_tiled_kernel")?;
                 let grid_x_tiled = n_u32.div_ceil(TILED_BN).max(1);
@@ -107,6 +108,24 @@ pub fn linear(
                     )
                 }?;
                 Ok(())
+            } else if m_rows < TILED_MIN_M
+                && (k_u32 as usize).is_multiple_of(8)
+                && (x_bf16 & 15) == 0
+                && (weight_ptr & 15) == 0
+            {
+                crate::linear_tc::linear_bf16_gemv_vec4(
+                    cache,
+                    ctx,
+                    stream,
+                    x_bf16,
+                    weight_ptr,
+                    m_rows,
+                    n_u32 as usize,
+                    k_u32 as usize,
+                    y_out,
+                    false,
+                    out_dtype,
+                )
             } else {
                 let module = cache.get_or_compile(ctx, ROW_MOD, ROW_SRC)?;
                 let func = module.function("linear_bf16_kernel")?;
@@ -140,6 +159,11 @@ pub fn linear(
             | QType::Q6G64Fp16
             | QType::Q8G32Fp16,
         ) => {
+            if use_quant_tc {
+                return crate::linear_tc::linear_quant_tiled_tc(
+                    cache, ctx, stream, x_bf16, weight_ptr, geom, m_rows, y_out, false, out_dtype,
+                );
+            }
             let mut bits = match geom.format {
                 QType::Q2G64Fp16 => 2u32,
                 QType::Q4G64Fp16 => 4,
@@ -185,6 +209,11 @@ pub fn linear(
             Ok(())
         }
         (QuantLayout::RowScale, QType::Fp8E4M3FnRowBf16 | QType::Fp8E4M3FnRowF32) => {
+            if use_quant_tc {
+                return crate::linear_tc::linear_quant_tiled_tc(
+                    cache, ctx, stream, x_bf16, weight_ptr, geom, m_rows, y_out, false, out_dtype,
+                );
+            }
             let mut scale_off = geom.scale_offset;
             let mut scale_is_f32 = i32::from(geom.format == QType::Fp8E4M3FnRowF32);
             let module = cache.get_or_compile(ctx, BLOCK_MOD, BLOCK_SRC)?;
@@ -213,6 +242,11 @@ pub fn linear(
             Ok(())
         }
         (QuantLayout::BlockScaleK16M128x4, QType::Nvfp4 | QType::Nvfp4Mul) => {
+            if use_quant_tc {
+                return crate::linear_tc::linear_quant_tiled_tc(
+                    cache, ctx, stream, x_bf16, weight_ptr, geom, m_rows, y_out, false, out_dtype,
+                );
+            }
             let mut scale_off = geom.scale_offset;
             let mut coeff_off = geom.divisor_offset;
             let mut mul_coeff = i32::from(geom.format == QType::Nvfp4Mul);
@@ -243,6 +277,11 @@ pub fn linear(
             Ok(())
         }
         (QuantLayout::G32ScaleRows16, QType::Fp8E4M3FnG32E8M0) => {
+            if use_quant_tc {
+                return crate::linear_tc::linear_quant_tiled_tc(
+                    cache, ctx, stream, x_bf16, weight_ptr, geom, m_rows, y_out, false, out_dtype,
+                );
+            }
             let mut scale_off = geom.scale_offset;
             let module = cache.get_or_compile(ctx, BLOCK_MOD, BLOCK_SRC)?;
             let func = module.function("linear_fp8_g32_rows16_kernel")?;
@@ -269,6 +308,11 @@ pub fn linear(
             Ok(())
         }
         (QuantLayout::Rg16, QType::Nvfp4Mul) => {
+            if use_quant_tc {
+                return crate::linear_tc::linear_quant_tiled_tc(
+                    cache, ctx, stream, x_bf16, weight_ptr, geom, m_rows, y_out, false, out_dtype,
+                );
+            }
             let mut coeff_off = geom.divisor_offset;
             let module = cache.get_or_compile(ctx, BLOCK_MOD, BLOCK_SRC)?;
             let func = module.function("linear_nvfp4_rg16_kernel")?;

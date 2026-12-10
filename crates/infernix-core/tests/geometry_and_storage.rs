@@ -236,5 +236,17 @@ fn dtype_tensor_content_hash_and_direct_io() {
     let mut aligned = AlignedBuffer::zeroed(4096).unwrap();
     assert_eq!(ro_disk.read_direct(0, &mut aligned).unwrap(), 4096);
     assert_eq!(aligned.as_slice(), wbuf.as_slice());
+
+    // Non-4 KiB-aligned file (5000 bytes): tail block read stops cleanly at EOF without
+    // issuing a second unaligned read past EOF, and reads past EOF return 0.
+    let tail_file = disk_dir.join("unaligned_tail.bin");
+    let tail_data: Vec<u8> = (0..5000usize).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+    fs::write(&tail_file, &tail_data).unwrap();
+    let ro_tail = ReadOnlyFile::open(&tail_file).unwrap();
+    assert_eq!(ro_tail.size_bytes(), 5000);
+    let mut tail_buf = AlignedBuffer::zeroed(8192).unwrap();
+    assert_eq!(ro_tail.read_direct(4096, &mut tail_buf).unwrap(), 904);
+    assert_eq!(&tail_buf.as_slice()[..904], &tail_data[4096..5000]);
+    assert_eq!(ro_tail.read_direct(8192, &mut tail_buf).unwrap(), 0);
     let _ = fs::remove_dir_all(&disk_dir);
 }

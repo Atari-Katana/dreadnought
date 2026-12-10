@@ -98,14 +98,24 @@ pub fn render_size(
 }
 
 fn open_pdfium() -> MediaResult<Library> {
-    for candidate in ["libpdfium.so", "libpdfium.so.1"] {
+    #[cfg(windows)]
+    let candidates: &[&str] = &["pdfium.dll"];
+    #[cfg(not(windows))]
+    let candidates: &[&str] = &["libpdfium.so", "libpdfium.so.1"];
+
+    for candidate in candidates {
         // SAFETY: Opening well-known optional shared library via dynamic loader.
         if let Ok(lib) = unsafe { Library::new(candidate) } {
             return Ok(lib);
         }
     }
     Err(MediaError::PdfUnavailable(
-        "libpdfium.so not found in dynamic library search path".into(),
+        if cfg!(windows) {
+            "pdfium.dll not found in dynamic library search path"
+        } else {
+            "libpdfium.so not found in dynamic library search path"
+        }
+        .into(),
     ))
 }
 

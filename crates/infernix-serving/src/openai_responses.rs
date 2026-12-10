@@ -22,7 +22,7 @@ use crate::prompt_bridge::ServingContext;
 use crate::responses_store::StoredResponse;
 use crate::tool_calls::{ParsedToolCall, ToolLoopGuard, extract_tool_names, parse_tool_calls};
 
-fn extract_responses_input(body: &Value) -> Result<Vec<Value>, ApiError> {
+pub(crate) fn extract_responses_input(body: &Value) -> Result<Vec<Value>, ApiError> {
     let Some(inp) = body.get("input") else {
         return Err(ApiError::invalid_request("missing 'input' field"));
     };
@@ -35,7 +35,7 @@ fn extract_responses_input(body: &Value) -> Result<Vec<Value>, ApiError> {
     }
 }
 
-fn encode_responses_prompt(
+pub(crate) fn encode_responses_prompt(
     ctx: &ServingContext,
     body: &Value,
     input_items: &[Value],
@@ -480,8 +480,5 @@ pub async fn handle_response_compact(
     State(ctx): State<Arc<ServingContext>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let items = extract_responses_input(&body)?;
-    Ok(Json(
-        json!({ "id": next_id("cmp"), "object": "response.compaction", "model": ctx.model_id, "output": items }),
-    ))
+    crate::compact::compact_responses(ctx, body).await
 }

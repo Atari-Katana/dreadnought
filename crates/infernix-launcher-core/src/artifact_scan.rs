@@ -258,13 +258,44 @@ fn infer_family(arch: Option<&str>, name: &str) -> String {
 
 pub fn list_directory(path_str: &str, include_files: bool) -> FsListing {
     if path_str.trim().is_empty() {
-        let mut entries = vec![FsEntry {
-            name: "/".into(),
-            path: "/".into(),
-            kind: "drive".into(),
-            size_bytes: None,
-        }];
-        if let Ok(home) = std::env::var("HOME") {
+        let mut entries = Vec::new();
+        #[cfg(windows)]
+        {
+            for letter in b'A'..=b'Z' {
+                let drive = format!("{}:\\", letter as char);
+                if Path::new(&drive).exists() {
+                    entries.push(FsEntry {
+                        name: drive.clone(),
+                        path: drive,
+                        kind: "drive".into(),
+                        size_bytes: None,
+                    });
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            entries.push(FsEntry {
+                name: "/".into(),
+                path: "/".into(),
+                kind: "drive".into(),
+                size_bytes: None,
+            });
+        }
+        if let Some(home) = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("USERPROFILE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("LOCALAPPDATA")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+        {
             entries.push(FsEntry {
                 name: format!("~ ({home})"),
                 path: home,

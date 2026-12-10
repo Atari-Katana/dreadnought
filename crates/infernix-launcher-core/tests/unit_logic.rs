@@ -5,8 +5,8 @@ use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use infernix_launcher_core::args::{
-    command_line_for_display, context_length, find_flag, flag_value, remove_flag,
-    render_launch_script_sh, set_flag, strip_managed_flags,
+    command_line_for_display, context_length, find_flag, flag_value, ps_quote, remove_flag,
+    render_launch_script_ps1, render_launch_script_sh, set_flag, strip_managed_flags,
 };
 use infernix_launcher_core::artifact_scan::scan_artifact_dirs;
 use infernix_launcher_core::auth::{
@@ -65,6 +65,33 @@ fn args_and_script_rendering() {
     assert!(sh.contains("export CUDA_VISIBLE_DEVICES=0"));
     assert!(sh.contains("'/models/qwen 3.5.infernix'"));
     assert!(command_line_for_display(&["a".into(), "b c".into()]).contains("'b c'"));
+
+    let mut ps_args = args.clone();
+    ps_args.push("@splat".into());
+    let ps1 = render_launch_script_ps1(
+        r"C:\Program Files\infernix\infernix-serve.exe",
+        r"D:\models\qwen 3.5's.infernix",
+        &ps_args,
+        &[
+            EnvVar {
+                name: "CUDA_VISIBLE_DEVICES".into(),
+                value: "0'1".into(),
+            },
+            EnvVar {
+                name: "BAD;INJECT".into(),
+                value: "evil".into(),
+            },
+        ],
+    );
+    assert!(ps1.starts_with("$ErrorActionPreference = 'Stop'\n"));
+    assert!(ps1.contains("$env:CUDA_VISIBLE_DEVICES = '0''1'"));
+    assert!(!ps1.contains("BAD;INJECT"));
+    assert!(ps1.contains(r"& 'C:\Program Files\infernix\infernix-serve.exe'"));
+    assert!(ps1.contains(r"'D:\models\qwen 3.5''s.infernix'"));
+    assert!(ps1.contains("'@splat'"));
+    assert_eq!(ps_quote("a'b"), "'a''b'");
+    assert_eq!(ps_quote("@vars"), "'@vars'");
+    assert_eq!(ps_quote("user@host"), "user@host");
 }
 
 #[test]

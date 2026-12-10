@@ -3,6 +3,11 @@
 
 mod bench_cmd;
 mod convert_cmd;
+mod hf_config;
+mod hf_moe;
+mod hf_resources;
+mod hf_tensors;
+mod hf_vision;
 mod inspect_cmd;
 mod quantize;
 

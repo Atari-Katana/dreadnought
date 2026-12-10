@@ -28,7 +28,7 @@ pub enum MediaError {
     #[error("PDF has {actual} pages (limit {limit})")]
     TooManyPages { actual: u32, limit: u32 },
 
-    /// Video container decoding requires FFmpeg native bindings not present in this build.
+    /// Video probing or frame decoding failed (`ffmpeg`/`ffprobe` binary missing or exited non-zero).
     #[error("video decoding unavailable: {0}")]
     VideoUnavailable(String),
 

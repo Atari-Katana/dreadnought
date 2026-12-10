@@ -9,8 +9,20 @@ use infernix_launcher_core::state::{LauncherApp, LauncherOptions};
 const EMBEDDED_INDEX_HTML: &str = include_str!("../assets/index.html");
 
 fn default_data_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
         return PathBuf::from(home).join(".infernix-launcher");
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        return PathBuf::from(profile).join(".infernix-launcher");
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+        && !local_app_data.trim().is_empty()
+    {
+        return PathBuf::from(local_app_data).join("infernix-launcher");
     }
     PathBuf::from(".infernix-launcher")
 }

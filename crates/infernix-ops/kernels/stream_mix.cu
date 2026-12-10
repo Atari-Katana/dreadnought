@@ -87,11 +87,11 @@ extern "C" __global__ void hc_gates_bf16_kernel(
     float* __restrict__ inject_out,
     u32 tokens,
     u32 rank,
-    u32 n_streams
+    u32 n_streams,
+    u32 z_cols
 ) {
     u64 idx = (u64)blockIdx.x * blockDim.x + threadIdx.x;
-    u32 z_cols = rank + n_streams;
-    u64 total = (u64)tokens * z_cols;
+    u64 total = (u64)tokens * (u64)z_cols;
     if (idx >= total) {
         return;
     }

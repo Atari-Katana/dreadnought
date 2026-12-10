@@ -283,28 +283,118 @@ impl SafetensorsFile {
 
     /// Reads a floating-point tensor (`F32`, `BF16`, `F16`, or `F64`) converted cleanly to `Vec<f32>`.
     pub fn read_f32(&self, name: &str) -> ArtifactResult<Vec<f32>> {
+        let total = self.tensor(name)?.element_count();
+        self.read_f32_range(name, 0, total)
+    }
+
+    /// Reads floating-point element range `[elem_begin, elem_end)` from `name` directly from disk
+    /// without buffering the entire tensor.
+    pub fn read_f32_range(
+        &self,
+        name: &str,
+        elem_begin: u64,
+        elem_end: u64,
+    ) -> ArtifactResult<Vec<f32>> {
         let t = self.tensor(name)?;
-        let raw = self.read_raw(name)?;
-        match t.dtype {
-            SafetensorsDType::F32 => Ok(raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect()),
-            SafetensorsDType::BF16 => Ok(raw
-                .chunks_exact(2)
-                .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
-                .collect()),
-            SafetensorsDType::F16 => Ok(raw
-                .chunks_exact(2)
-                .map(|c| f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
-                .collect()),
-            SafetensorsDType::F64 => Ok(raw
-                .chunks_exact(8)
-                .map(|c| f64::from_le_bytes(c.try_into().expect("8B")) as f32)
-                .collect()),
-            other => Err(ArtifactError::InvalidArtifact(format!(
-                "{name}: cannot convert Safetensors dtype {other:?} to f32"
-            ))),
+        let total = t.element_count();
+        if elem_begin > elem_end || elem_end > total {
+            return Err(ArtifactError::InvalidArtifact(format!(
+                "{name}: element range [{elem_begin}, {elem_end}) out of bounds ({total})"
+            )));
         }
+        if elem_begin == elem_end {
+            return Ok(Vec::new());
+        }
+        let width = t.dtype.byte_width();
+        let byte_begin = elem_begin.checked_mul(width).ok_or_else(|| {
+            ArtifactError::InvalidArtifact(format!("{name}: byte offset overflow"))
+        })?;
+        let byte_len = (elem_end - elem_begin)
+            .checked_mul(width)
+            .ok_or_else(|| ArtifactError::InvalidArtifact(format!("{name}: byte span overflow")))?;
+        let len = usize::try_from(byte_len)
+            .map_err(|_| ArtifactError::InvalidArtifact(format!("{name}: range exceeds usize")))?;
+        let mut raw = vec![0u8; len];
+        let got = self
+            .file
+            .read_exact_at(self.payload_offset + t.data_begin + byte_begin, &mut raw)?;
+        if got != len {
+            return Err(ArtifactError::InvalidArtifact(format!(
+                "{name}: short range read ({got} != {len})"
+            )));
+        }
+        decode_f32_slice(name, t.dtype, &raw)
+    }
+}
+
+fn decode_f32_slice(name: &str, dtype: SafetensorsDType, raw: &[u8]) -> ArtifactResult<Vec<f32>> {
+    match dtype {
+        SafetensorsDType::F32 => Ok(raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()),
+        SafetensorsDType::BF16 => Ok(raw
+            .chunks_exact(2)
+            .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect()),
+        SafetensorsDType::F16 => Ok(raw
+            .chunks_exact(2)
+            .map(|c| f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
+            .collect()),
+        SafetensorsDType::F64 => Ok(raw
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().expect("8B")) as f32)
+            .collect()),
+        other => Err(ArtifactError::InvalidArtifact(format!(
+            "{name}: cannot convert Safetensors dtype {other:?} to f32"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn read_f32_range_slices_and_rejects_oob() {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("infernix_st_range_{ns}.safetensors"));
+        let vals: Vec<f32> = (0..12).map(|i| (i as f32) * 0.5 - 2.0).collect();
+        let bf_bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
+            .collect();
+        let f32_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut data = Vec::new();
+        data.extend_from_slice(&bf_bytes);
+        let f32_off0 = data.len();
+        data.extend_from_slice(&f32_bytes);
+        let mut hb = json!({
+            "bf": { "dtype": "BF16", "shape": [3, 4], "data_offsets": [0, f32_off0] },
+            "fp": { "dtype": "F32", "shape": [3, 4], "data_offsets": [f32_off0, data.len()] }
+        })
+        .to_string()
+        .into_bytes();
+        while !hb.len().is_multiple_of(8) {
+            hb.push(b' ');
+        }
+        let mut raw = Vec::with_capacity(8 + hb.len() + data.len());
+        raw.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&hb);
+        raw.extend_from_slice(&data);
+        std::fs::write(&path, raw).unwrap();
+
+        let sf = SafetensorsFile::open(&path).unwrap();
+        assert_eq!(sf.read_f32_range("bf", 4, 8).unwrap(), &vals[4..8]);
+        assert_eq!(sf.read_f32_range("fp", 8, 12).unwrap(), &vals[8..12]);
+        assert!(sf.read_f32_range("bf", 3, 3).unwrap().is_empty());
+        assert!(sf.read_f32_range("bf", 8, 13).is_err());
+        assert!(sf.read_f32_range("bf", 5, 4).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

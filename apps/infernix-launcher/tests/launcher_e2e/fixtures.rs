@@ -18,21 +18,19 @@ pub fn unique_tmp(tag: &str) -> PathBuf {
 }
 
 pub fn find_infernix_serve_bin() -> Option<PathBuf> {
+    let exe_name = format!("infernix-serve{}", env::consts::EXE_SUFFIX);
     if let Ok(exe) = env::current_exe()
         && let Some(deps) = exe.parent()
         && let Some(target_dir) = deps.parent()
     {
-        let p = target_dir.join("infernix-serve");
+        let p = target_dir.join(&exe_name);
         if p.is_file() {
             return Some(p);
         }
     }
     let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
     for profile in ["debug", "release"] {
-        let cand = manifest_root
-            .join("target")
-            .join(profile)
-            .join("infernix-serve");
+        let cand = manifest_root.join("target").join(profile).join(&exe_name);
         if cand.is_file() {
             return Some(cand);
         }

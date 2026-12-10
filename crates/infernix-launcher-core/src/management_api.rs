@@ -8,7 +8,7 @@ use infernix_product::serve_options::serve_usage_text;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::args::{command_line_for_display, render_launch_script_sh};
+use crate::args::{command_line_for_display, render_launch_script_ps1, render_launch_script_sh};
 use crate::auth::to_key_info;
 use crate::error::{LauncherError, LauncherResult};
 use crate::hf_hub::{builtin_catalog, hf_list_files};
@@ -147,12 +147,15 @@ pub async fn get_model_script(
 ) -> LauncherResult<Json<Value>> {
     let (cfg, art) = app.find_config_and_artifact(&id)?;
     let exe = app.resolve_serve_executable()?;
-    let sh = render_launch_script_sh(&exe.to_string_lossy(), &art.path, &cfg.args, &cfg.env);
-    let mut argv = vec![exe.to_string_lossy().into_owned(), art.path];
+    let exe_str = exe.to_string_lossy().into_owned();
+    let sh = render_launch_script_sh(&exe_str, &art.path, &cfg.args, &cfg.env);
+    let ps1 = render_launch_script_ps1(&exe_str, &art.path, &cfg.args, &cfg.env);
+    let mut argv = vec![exe_str, art.path];
     argv.extend(cfg.args);
     Ok(Json(json!({
         "display": command_line_for_display(&argv),
         "sh": sh,
+        "ps1": ps1,
     })))
 }
 

@@ -1,16 +1,23 @@
-//! `convert-safetensors` and `gen-config` commands.
+//! `convert-safetensors` (raw Hugging Face + passthrough) and `gen-config` commands.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use infernix_artifact::safetensors::SafetensorsFile;
 use infernix_artifact::writer::{ArtifactWriteOptions, ArtifactWriter, ObjectWriteSpec};
+use infernix_core::weight::QType;
 use infernix_product::logging::format_pretty_bytes;
 use infernix_runtime::engine::Engine;
 use infernix_runtime::types::{EngineOptions, KvCapacityPolicy};
 use serde_json::{Map, Value, json};
 
-use crate::quantize::{TargetDType, convert_tensor, plan_tensor_spec};
+use crate::hf_config::{DetectedConfig, NormalizedQwen35, detect_and_normalize_config};
+use crate::hf_resources::bundle_hf_resources;
+use crate::hf_tensors::{TensorInventory, TensorOp, plan_qwen3_5_tensors};
+use crate::quantize::{
+    TargetDType, convert_tensor, convert_tensor_planned, encode_f32_as_bf16_checked,
+    plan_tensor_spec, quantize_f32_2d,
+};
 
 pub fn cmd_convert_safetensors(
     input_dir: &Path,
@@ -33,25 +40,29 @@ pub fn cmd_convert_safetensors(
     let cfg: Value = serde_json::from_str(&cfg_raw)
         .map_err(|e| format!("invalid '{}': {e}", cfg_path.display()))?;
 
-    let mut st_paths: Vec<PathBuf> = fs::read_dir(input_dir)
-        .map_err(|e| format!("cannot read '{}': {e}", input_dir.display()))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("safetensors"))
-        .collect();
-    st_paths.sort();
-    if st_paths.is_empty() {
-        return Err(format!(
-            "no .safetensors files in '{}'",
-            input_dir.display()
-        ));
+    let inv = TensorInventory::scan(input_dir)?;
+    match detect_and_normalize_config(&cfg, inv.has_vision())? {
+        DetectedConfig::Passthrough(raw_cfg) => {
+            convert_passthrough(input_dir, output, max_file_bytes, target, &inv, &raw_cfg)
+        }
+        DetectedConfig::Qwen3_5(norm) => {
+            convert_qwen3_5(input_dir, output, max_file_bytes, target, &inv, &norm)
+        }
     }
+}
 
-    // Pass 1: plan object directory and bindings from headers without buffering tensor data.
+fn convert_passthrough(
+    input_dir: &Path,
+    output: &Path,
+    max_file_bytes: Option<u64>,
+    target: TargetDType,
+    inv: &TensorInventory,
+    cfg: &Value,
+) -> Result<(), String> {
     let mut specs = Vec::new();
     let mut bindings = Map::new();
     let mut tensor_count = 0usize;
-    for st_path in &st_paths {
+    for st_path in &inv.st_paths {
         let sf = SafetensorsFile::open(st_path)
             .map_err(|e| format!("failed reading '{}': {e}", st_path.display()))?;
         for (name, t) in sf.tensors() {
@@ -90,10 +101,9 @@ pub fn cmd_convert_safetensors(
         opts.max_file_bytes = bytes;
     }
 
-    // Pass 2: stream converted/quantized payloads one tensor at a time.
     let mut writer = ArtifactWriter::create(output, &specs, opts)
         .map_err(|e| format!("ArtifactWriter::create failed: {e}"))?;
-    for st_path in &st_paths {
+    for st_path in &inv.st_paths {
         let sf = SafetensorsFile::open(st_path)
             .map_err(|e| format!("failed reading '{}': {e}", st_path.display()))?;
         for (name, t) in sf.tensors() {
@@ -113,13 +123,202 @@ pub fn cmd_convert_safetensors(
     writer
         .finish()
         .map_err(|e| format!("ArtifactWriter::finish failed: {e}"))?;
-
     println!(
-        "converted {} tensors from {} -> {}",
-        tensor_count,
+        "converted {tensor_count} tensors from {} -> {}",
         input_dir.display(),
         output.display()
     );
+    Ok(())
+}
+
+fn convert_qwen3_5(
+    input_dir: &Path,
+    output: &Path,
+    max_file_bytes: Option<u64>,
+    target: TargetDType,
+    inv: &TensorInventory,
+    norm: &NormalizedQwen35,
+) -> Result<(), String> {
+    let mut planned = plan_qwen3_5_tensors(norm, inv, target)?;
+    let tensor_count = planned.specs.len();
+    let res = bundle_hf_resources(input_dir, norm.dim("vocab_size"), norm.vision_json.as_ref())?;
+    for (oid, bytes) in &res.objects {
+        planned.specs.push(ObjectWriteSpec::Resource {
+            id: oid.clone(),
+            bytes: bytes.len() as u64,
+        });
+    }
+
+    let mut text_rec = Map::new();
+    text_rec.insert("config".into(), Value::Object(norm.text_json.clone()));
+    if !res.text_refs.is_empty() {
+        text_rec.insert("resources".into(), Value::Object(res.text_refs.clone()));
+    }
+    let mut components = Map::new();
+    components.insert("text".into(), Value::Object(text_rec));
+    if let Some(v_cfg) = &norm.vision_json {
+        let mut vis_rec = Map::new();
+        vis_rec.insert("config".into(), Value::Object(v_cfg.clone()));
+        vis_rec.insert("target".into(), Value::String("text".into()));
+        if !res.vision_refs.is_empty() {
+            vis_rec.insert("resources".into(), Value::Object(res.vision_refs.clone()));
+        }
+        components.insert("vision".into(), Value::Object(vis_rec));
+    }
+
+    let mut metadata = Map::new();
+    if let Some(cnt) = res.token_count {
+        metadata.insert("token_count".into(), json!(cnt));
+        metadata.insert("special_token_ids".into(), json!(res.special_token_ids));
+    }
+    let mut provenance = Map::new();
+    provenance.insert(
+        "source_format".into(),
+        json!(if inv.has_canonical() {
+            "infernix_normalized"
+        } else {
+            "huggingface"
+        }),
+    );
+    let mut opts = ArtifactWriteOptions {
+        components,
+        bindings: planned.bindings,
+        metadata,
+        provenance,
+        ..ArtifactWriteOptions::default()
+    };
+    if let Some(bytes) = max_file_bytes {
+        opts.max_file_bytes = bytes;
+    }
+
+    let mut writer = ArtifactWriter::create(output, &planned.specs, opts)
+        .map_err(|e| format!("ArtifactWriter::create failed: {e}"))?;
+    stream_tensor_ops(inv, &planned.ops_by_shard, &mut writer)?;
+    for (oid, bytes) in &res.objects {
+        writer
+            .write_object(oid, bytes)
+            .map_err(|e| format!("write_object '{oid}' failed: {e}"))?;
+    }
+    writer
+        .finish()
+        .map_err(|e| format!("ArtifactWriter::finish failed: {e}"))?;
+
+    println!(
+        "converted {tensor_count} tensors + {} resources from {} -> {}",
+        res.objects.len(),
+        input_dir.display(),
+        output.display()
+    );
+    Ok(())
+}
+
+fn emit_quant(
+    w: &mut ArtifactWriter,
+    id: &str,
+    v: &[f32],
+    r: u64,
+    c: u64,
+    qt: QType,
+) -> Result<(), String> {
+    let bytes = quantize_f32_2d(id, v, r, c, qt)?;
+    w.write_object(id, &bytes).map_err(|e| e.to_string())
+}
+
+fn stream_tensor_ops(
+    inv: &TensorInventory,
+    ops: &[Vec<TensorOp>],
+    w: &mut ArtifactWriter,
+) -> Result<(), String> {
+    for (idx, st_path) in inv.st_paths.iter().enumerate() {
+        if ops[idx].is_empty() {
+            continue;
+        }
+        let sf = SafetensorsFile::open(st_path).map_err(|e| e.to_string())?;
+        for op in &ops[idx] {
+            match op {
+                TensorOp::Direct {
+                    src,
+                    dst,
+                    shape,
+                    qtype,
+                    layout,
+                } => {
+                    let mut t = sf.tensor(src).map_err(|e| e.to_string())?.clone();
+                    t.shape = shape.clone();
+                    let raw = convert_tensor_planned(&sf, src, dst, &t, *qtype, *layout)?;
+                    w.write_object(dst, &raw).map_err(|e| e.to_string())?;
+                }
+                TensorOp::Conv1d(src, dst, taps, ch) => {
+                    let vals = sf.read_f32(src).map_err(|e| e.to_string())?;
+                    let mut reordered = Vec::with_capacity(taps * ch);
+                    for ti in 0..*taps {
+                        for c in 0..*ch {
+                            reordered.push(vals[c * taps + ti]);
+                        }
+                    }
+                    let raw = encode_f32_as_bf16_checked(dst, &reordered)?;
+                    w.write_object(dst, &raw).map_err(|e| e.to_string())?;
+                }
+                TensorOp::SplitQ(src, q, g, heads, hd, h, qt) => {
+                    let vals = sf.read_f32(src).map_err(|e| e.to_string())?;
+                    let stride = hd * h;
+                    let (mut qv, mut gv) = (
+                        Vec::with_capacity(heads * stride),
+                        Vec::with_capacity(heads * stride),
+                    );
+                    for hi in 0..*heads {
+                        let b = hi * 2 * stride;
+                        qv.extend_from_slice(&vals[b..b + stride]);
+                        gv.extend_from_slice(&vals[b + stride..b + 2 * stride]);
+                    }
+                    emit_quant(w, q, &qv, (heads * hd) as u64, *h as u64, qt[0])?;
+                    emit_quant(w, g, &gv, (heads * hd) as u64, *h as u64, qt[1])?;
+                }
+                TensorOp::SplitRows(src, cols, slices) => {
+                    let c = *cols as u64;
+                    for (dst, s, rows, qt) in slices {
+                        let b = (*s as u64) * c;
+                        let e = b + (*rows as u64) * c;
+                        let sub = sf
+                            .read_f32_range(src, b, e)
+                            .map_err(|err| err.to_string())?;
+                        emit_quant(w, dst, &sub, *rows as u64, c, *qt)?;
+                    }
+                }
+                TensorOp::FusedExp(src, lp, ne, r, c, down, qt) => {
+                    let (ru, cu) = (*r as u64, *c as u64);
+                    let span = ru * cu;
+                    for e in 0..*ne {
+                        let eu = e as u64;
+                        if *down {
+                            let d = format!("{lp}moe/experts/{e}/down");
+                            let sub = sf
+                                .read_f32_range(src, eu * span, (eu + 1) * span)
+                                .map_err(|err| err.to_string())?;
+                            emit_quant(w, &d, &sub, ru, cu, *qt)?;
+                        } else {
+                            let b = eu * 2 * span;
+                            let g_sub = sf
+                                .read_f32_range(src, b, b + span)
+                                .map_err(|err| err.to_string())?;
+                            emit_quant(
+                                w,
+                                &format!("{lp}moe/experts/{e}/gate"),
+                                &g_sub,
+                                ru,
+                                cu,
+                                *qt,
+                            )?;
+                            let u_sub = sf
+                                .read_f32_range(src, b + span, b + 2 * span)
+                                .map_err(|err| err.to_string())?;
+                            emit_quant(w, &format!("{lp}moe/experts/{e}/up"), &u_sub, ru, cu, *qt)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -137,18 +336,9 @@ pub fn cmd_gen_config(artifact: &Path, out_path: &Path, device: i32) -> Result<(
     let toml_text = format!(
         "# Generated by infernix-tools gen-config\n\
          # GPU: {} (total {}), arch: {arch}, fits={}\n\
-         model = {:?}\n\
-         device = {device}\n\
-         kv_dtype = \"fp8\"\n\
-         kv_capacity = {kv_tokens}\n\
-         max_context = {kv_tokens}\n\
-         logits_dtype = \"fp32\"\n\n\
-         [cli]\n\
-         max_new = 256\n\n\
-         [serve]\n\
-         host = \"127.0.0.1\"\n\
-         port = 8080\n\
-         max_concurrency = 2\n",
+         model = {:?}\ndevice = {device}\nkv_dtype = \"fp8\"\n\
+         kv_capacity = {kv_tokens}\nmax_context = {kv_tokens}\nlogits_dtype = \"fp32\"\n\n\
+         [cli]\nmax_new = 256\n\n[serve]\nhost = \"127.0.0.1\"\nport = 8080\nmax_concurrency = 2\n",
         plan.gpu.name,
         format_pretty_bytes(plan.gpu.total_bytes),
         plan.fits,

@@ -138,6 +138,27 @@ impl AblationRunner {
             unsafe {
                 libc::kill(p as libc::pid_t, libc::SIGTERM);
             }
+            #[cfg(windows)]
+            {
+                const PROCESS_TERMINATE: u32 = 0x0001;
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn OpenProcess(
+                        desired_access: u32,
+                        inherit_handle: i32,
+                        process_id: u32,
+                    ) -> *mut std::ffi::c_void;
+                    fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+                    fn CloseHandle(object: *mut std::ffi::c_void) -> i32;
+                }
+                let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, p) };
+                if !handle.is_null() {
+                    unsafe {
+                        TerminateProcess(handle, 1);
+                        CloseHandle(handle);
+                    }
+                }
+            }
             let _ = p;
         }
     }

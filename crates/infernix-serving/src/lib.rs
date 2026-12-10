@@ -4,6 +4,7 @@
 pub mod anthropic_messages;
 pub mod auth_cors;
 pub mod citations;
+pub mod compact;
 pub mod decide;
 pub mod error;
 pub mod metrics;
