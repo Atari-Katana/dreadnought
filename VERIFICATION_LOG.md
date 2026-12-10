@@ -2,7 +2,7 @@
 
 Chronological log of verified builds, hardware tests, real checkpoint runs, and cross-compilation checks on **BEATRICE** (`NVIDIA GeForce RTX 5060 Ti`, `sm_120a` / `12.0`, `16311 MiB` VRAM, NVIDIA Driver `620.73.04`, Fedora 44 x86_64, Rust `1.94.1`).
 
-## 1. Integrated Build, Cross-Compile & Static/Test Gate (Wave D Final)
+## 1. Integrated Build, Cross-Compile & Static/Test Gate (Wave 4)
 - **Commands Executed:**
   ```bash
   cargo build --bins
@@ -13,9 +13,8 @@ Chronological log of verified builds, hardware tests, real checkpoint runs, and 
 - **Observed Results:**
   - All 6 workspace executables built cleanly in `dev` and `release` profiles (`exit 0`).
   - All 16 workspace crates and apps checked cleanly for `x86_64-pc-windows-gnu` (`exit 0`, 0 errors).
-  - `scripts/audit_repo.py --full` exited `0`:
-    - **272 tracked files**, **68,778 total lines**, max file length **492 lines** (`<= 500`), `0` forbidden catch-all filenames, `0` `todo!()`/`unimplemented!()`, `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean.
-    - **36 test suites (including unit tests):** **98 passed, 0 failed, 0 ignored**.
+  - `python3 scripts/audit_repo.py --full` exited `0`: **`274` tracked files**, **`69,738` total lines**, max file length **`490` lines** (`<= 500`), `0` forbidden catch-all filenames, `0` `todo!()`/`unimplemented!()`, `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean.
+  - **37 integration suites (+ unit tests):** **100 passed, 0 failed, 0 ignored**.
 
 ## 2. Pure Native Rust HF Checkpoint Conversion & RTX 5060 Ti E2E
 - **Checkpoint:** `SoftMaxRD/Qwen3.5-0.8B-Kurdish-Sorani` (`Qwen3_5ForConditionalGeneration`, 24 layers)
@@ -27,6 +26,13 @@ Chronological log of verified builds, hardware tests, real checkpoint runs, and 
   - `infernix --prompt "Hello" --max-new 16 --greedy`: `, I'm John. I'm going to show you how to use the for` (`prompt=1 completion=16 finish=Length`, `exit 0`).
   - `infernix-perplexity --context 128 --stride 64`: `windows=1 scored_tokens=35 mean_nll=5.005970 perplexity=149.301895 elapsed=174.1 ms` (`exit 0`).
   - `infernix-certify reference` + `verify`: `positions=35 mean_kl=0.00000000 top1_flip_rate=0.000000` (`exit 0`).
+  - **Post-Wave 4 Live Runtime (`ForwardScratch` + `linear_add` + all 8 `--kv-dtype` profiles, `--max-new 32 --greedy`)**:
+    - `bf16` cold JIT: `4.17 s` (`7.7 tok/s`), warmed `bf16`: `664.5 ms` (`48.2 tok/s`)
+    - `fp8` first quant JIT: `2.85 s` (`11.2 tok/s`), `int8`: `360.9 ms` (`88.7 tok/s`), `bf16p`: `363.3 ms` (`88.1 tok/s`), `nvfp4`: `373.8 ms` (`85.6 tok/s`), `k4v2`: `374.5 ms` (`85.4 tok/s`), `k8v4`: `383.0 ms` (`83.5 tok/s`), `vq2`: `386.5 ms` (`82.8 tok/s`).
+    - `infernix-perplexity` (`294` scored tokens, `--context 128 --stride 64`): `bf16` `mean_nll=5.156098` (`ppl=173.486111`, `1.59 s`) vs `fp8` `mean_nll=5.152322` (`ppl=172.832342`, `1.37 s`).
+  - **Out-of-Tree C++ `<REF>` Build & Interop Check (`858/858` Ninja targets, CUDA `13.4.92`, GCC `16.2.1`)**:
+    - Built C++ `infernix`, `infernix-perplexity`, `infernix-certify` (`0` warnings, `0` errors in `13:42.47`).
+    - Confirmed `<REF>` requires `Use` edges (`uses: 0` in Rust `convert-safetensors`; all `183` unfused text bindings identical byte-for-byte) and `<REF>/src/ops/weight_input.cpp:172-203` rejects `0.8B` (`H=1024`) while Rust executes it natively.
 
 ## 3. Release Benchmarks (`infernix-tools bench-gpu`)
 - **D2D HBM Copy (`64 MiB`, `iters=30`):** `10.551–10.592 ms` (`380.16–381.61 GB/s`).

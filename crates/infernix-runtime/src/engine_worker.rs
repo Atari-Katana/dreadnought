@@ -54,7 +54,12 @@ impl EngineWorkerState {
                     let ctx = CudaContext::new(opts.device_ordinal)?;
                     ctx.make_current()?;
                     let stream = CudaStream::new(&ctx)?;
-                    let (model, meta) = LoadedModel::load(&ctx, &opts.artifact_path, &load_opts)?;
+                    let (model, meta) = LoadedModel::load_with_kv(
+                        &ctx,
+                        &opts.artifact_path,
+                        &load_opts,
+                        opts.kv_format,
+                    )?;
                     let conc = opts.concurrency.clamp(1, MAX_CONCURRENCY) as usize;
                     let mut slots = Vec::with_capacity(conc);
                     for _ in 0..conc {

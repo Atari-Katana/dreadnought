@@ -5,8 +5,10 @@ use std::path::Path;
 
 use infernix_artifact::reader::ArtifactReader;
 use infernix_core::cuda::{CudaContext, CudaStream};
+use infernix_core::kv_format::KvCacheStorage;
 use infernix_models::drafter_block::{
-    DrafterHostSnapshot, capture_kv_layers, copy_buf_host, ingest_tap_prefix, restore_kv_layers,
+    DrafterHostSnapshot, KvLayerSnapshot, capture_kv_layers, copy_buf_host, ingest_tap_prefix,
+    restore_kv_layers,
 };
 use infernix_models::drafter_config::{DrafterKind, DrafterTargetMeta};
 use infernix_models::drafter_forward::DraftOutput;
@@ -29,14 +31,14 @@ use crate::types::{ModelMetadata, ScoreResult};
 #[derive(Debug, Clone)]
 pub struct HostStateSnapshot {
     pub past_len: usize,
-    pub kv_layers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub kv_layers: Vec<KvLayerSnapshot>,
     pub gdn_layers: Vec<(Vec<u8>, Vec<u8>)>,
     pub token_history: Vec<i32>,
     pub drafter: Option<DrafterHostSnapshot>,
 }
 
 pub enum TargetState {
-    Qwen3_5(Qwen3_5State),
+    Qwen3_5(Box<Qwen3_5State>),
     Qwen4(Qwen4State),
     Inkling2(Inkling2State),
 }
@@ -80,29 +82,21 @@ impl LaneState {
 
     pub fn capture_snapshot(&self, stream: &CudaStream) -> RuntimeResult<HostStateSnapshot> {
         stream.synchronize()?;
-        let (kvs, gdns, token_history, past_len) = match &self.target {
-            TargetState::Qwen3_5(s) => {
-                (&s.kv_layers[..], &s.gdn_layers[..], Vec::new(), s.past_len)
-            }
-            TargetState::Qwen4(s) => (
-                &s.kv_layers[..],
-                &s.gdn_layers[..],
-                s.token_history.clone(),
-                s.past_len,
-            ),
-            TargetState::Inkling2(s) => (&s.kv_layers[..], &[][..], Vec::new(), s.past_len),
+        let past_len = self.past_len();
+        let (kvs, gdns, token_history) = match &self.target {
+            TargetState::Qwen3_5(s) => (&s.kv_layers[..], &s.gdn_layers[..], Vec::new()),
+            TargetState::Qwen4(s) => (&s.kv_layers[..], &s.gdn_layers[..], s.token_history.clone()),
+            TargetState::Inkling2(s) => (&s.kv_layers[..], &[][..], Vec::new()),
         };
         let drafter = self
             .drafter
             .as_ref()
             .map(DrafterState::capture_host)
             .transpose()?;
-        let kv_layers = capture_kv_layers(kvs, past_len)?;
-        let gdn_layers = capture_gdn(gdns)?;
         Ok(HostStateSnapshot {
             past_len,
-            kv_layers,
-            gdn_layers,
+            kv_layers: capture_kv_layers(kvs, past_len)?,
+            gdn_layers: capture_gdn(gdns)?,
             token_history,
             drafter,
         })
@@ -172,12 +166,13 @@ pub enum TargetModel {
 pub struct LoadedModel {
     pub target: TargetModel,
     pub drafter: Option<DrafterModel>,
+    pub kv_format: KvCacheStorage,
 }
 
 pub fn inspect_artifact_metadata(path: &Path) -> RuntimeResult<ModelMetadata> {
     let reader = ArtifactReader::open(path)?;
     let dir = reader.directory();
-    let weights_bytes: u64 = dir
+    let w_bytes: u64 = dir
         .objects
         .iter()
         .filter_map(|o| o.as_tensor())
@@ -190,27 +185,21 @@ pub fn inspect_artifact_metadata(path: &Path) -> RuntimeResult<ModelMetadata> {
         .config;
     let arch_name = cfg
         .get("architectures")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_str())
+        .and_then(|v| v.as_array()?.first()?.as_str())
         .unwrap_or("");
     let model_type = cfg.get("model_type").and_then(|v| v.as_str()).unwrap_or("");
     let arch = resolve_architecture(arch_name, model_type)?;
-    let vocab_size = cfg.get("vocab_size").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let max_position_embeddings = cfg
-        .get("max_position_embeddings")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(2048) as u32;
-    let eos_token_id = cfg
+    let get_u64 = |k, def| cfg.get(k).and_then(|v| v.as_u64()).unwrap_or(def);
+    let eos = cfg
         .get("eos_token_id")
         .and_then(|v| v.as_i64())
         .map(|v| v as i32);
     Ok(ModelMetadata {
         arch,
-        vocab_size,
-        max_position_embeddings,
-        eos_token_id,
-        weights_bytes,
+        vocab_size: get_u64("vocab_size", 0) as usize,
+        max_position_embeddings: get_u64("max_position_embeddings", 2048) as u32,
+        eos_token_id: eos,
+        weights_bytes: w_bytes,
     })
 }
 
@@ -219,6 +208,15 @@ impl LoadedModel {
         ctx: &CudaContext,
         path: &Path,
         opts: &LoadOptions,
+    ) -> RuntimeResult<(Self, ModelMetadata)> {
+        Self::load_with_kv(ctx, path, opts, opts.reference_kv)
+    }
+
+    pub fn load_with_kv(
+        ctx: &CudaContext,
+        path: &Path,
+        opts: &LoadOptions,
+        kv_format: KvCacheStorage,
     ) -> RuntimeResult<(Self, ModelMetadata)> {
         let meta = inspect_artifact_metadata(path)?;
         let target = match meta.arch {
@@ -231,17 +229,51 @@ impl LoadedModel {
             }
         };
         let reader = ArtifactReader::open(path)?;
+        if let Some(hd) = reader
+            .directory()
+            .components
+            .get("text")
+            .and_then(|c| c.config.get("head_dim"))
+            .and_then(|v| v.as_i64())
+            .and_then(|h| i32::try_from(h).ok())
+            .filter(|&h| h > 0)
+        {
+            infernix_core::kv_format::paged_kv_storage_layout(kv_format, hd)?;
+        }
         let st = CudaStream::new(ctx)?;
-        let (store, head, dm, _) = target_refs(&target);
+        let (store, head, _) = target.weights_ref();
+        let dm = target.drafter_meta();
         let drafter = DrafterModel::load(ctx, &st, reader.directory(), store, head, dm, opts)?;
-        Ok((Self { target, drafter }, meta))
+        Ok((
+            Self {
+                target,
+                drafter,
+                kv_format,
+            },
+            meta,
+        ))
     }
 
     pub fn new_state(&self, ctx: &CudaContext, max_seq_len: usize) -> RuntimeResult<LaneState> {
+        self.new_state_with_kv(ctx, max_seq_len, self.kv_format)
+    }
+
+    pub fn new_state_with_kv(
+        &self,
+        ctx: &CudaContext,
+        max_seq_len: usize,
+        storage: KvCacheStorage,
+    ) -> RuntimeResult<LaneState> {
         let target = match &self.target {
-            TargetModel::Qwen3_5(m) => TargetState::Qwen3_5(m.new_state(ctx, max_seq_len)?),
-            TargetModel::Qwen4(m) => TargetState::Qwen4(m.new_state(ctx, max_seq_len)?),
-            TargetModel::Inkling2(m) => TargetState::Inkling2(m.new_state(ctx, max_seq_len)?),
+            TargetModel::Qwen3_5(m) => {
+                TargetState::Qwen3_5(Box::new(m.new_state_with_kv(ctx, max_seq_len, storage)?))
+            }
+            TargetModel::Qwen4(m) => {
+                TargetState::Qwen4(m.new_state_with_kv(ctx, max_seq_len, storage)?)
+            }
+            TargetModel::Inkling2(m) => {
+                TargetState::Inkling2(m.new_state_with_kv(ctx, max_seq_len, storage)?)
+            }
         };
         let drafter = self
             .drafter
@@ -283,15 +315,14 @@ impl LoadedModel {
         toks: &[i32],
         ablate: bool,
     ) -> RuntimeResult<Vec<f32>> {
-        let logits = match (&self.target, &mut lane.target) {
+        Ok(match (&self.target, &mut lane.target) {
             (TargetModel::Qwen3_5(m), TargetState::Qwen3_5(s)) => {
                 m.forward(ctx, st, s, toks, None, ablate)?
             }
             (TargetModel::Qwen4(m), TargetState::Qwen4(s)) => m.forward(ctx, st, s, toks)?,
             (TargetModel::Inkling2(m), TargetState::Inkling2(s)) => m.forward(ctx, st, s, toks)?,
             _ => unreachable!("mismatched model and state variant"),
-        };
-        Ok(logits)
+        })
     }
 
     pub fn forward_tapped(
@@ -306,7 +337,7 @@ impl LoadedModel {
             .drafter
             .as_ref()
             .map_or(&[][..], DrafterModel::target_layer_ids);
-        let out = match (&self.target, &mut lane.target) {
+        Ok(match (&self.target, &mut lane.target) {
             (TargetModel::Qwen3_5(m), TargetState::Qwen3_5(s)) => {
                 qwen3_5_forward_with_taps(m, ctx, st, s, toks, taps, ablate)?
             }
@@ -317,8 +348,7 @@ impl LoadedModel {
                 inkling2_forward_with_taps(m, ctx, st, s, toks, taps)?
             }
             _ => unreachable!("mismatched model and state variant"),
-        };
-        Ok(out)
+        })
     }
 
     pub fn forward_and_ingest(
@@ -349,16 +379,13 @@ impl LoadedModel {
         let (Some(dm), Some(ds)) = (&self.drafter, &mut lane.drafter) else {
             return Ok(());
         };
-        Ok(ingest_tap_prefix(
-            dm,
-            ctx,
-            st,
-            ds,
-            toks,
+        let (tp, lh, emb) = (
             tap.tapped.as_ref(),
             &tap.last_hidden,
-            commit,
-            target_refs(&self.target).3,
+            self.target.weights_ref().2,
+        );
+        Ok(ingest_tap_prefix(
+            dm, ctx, st, ds, toks, tp, lh, commit, emb,
         )?)
     }
 
@@ -376,7 +403,7 @@ impl LoadedModel {
         if dm.kind == DrafterKind::Mtp && ds.last_target_hidden.is_none() {
             return Ok(None);
         }
-        let (_, head, _, emb) = target_refs(&self.target);
+        let (_, head, emb) = self.target.weights_ref();
         Ok(Some(
             dm.propose(ctx, st, ds, anchor, steps, emb, head, false)?,
         ))
@@ -399,8 +426,7 @@ impl LoadedModel {
         let mut lane = self.new_state(ctx, max_ctx.max(toks.len()))?;
         let (vocab, start) = (self.vocab_size(), first_target.max(1));
         let logits = self.forward(ctx, st, &mut lane, &toks[..toks.len() - 1], ablate)?;
-        let mut token_logprobs = Vec::with_capacity(toks.len() - start);
-        let mut nll_sum = 0.0f64;
+        let (mut token_logprobs, mut nll_sum) = (Vec::with_capacity(toks.len() - start), 0.0f64);
         for (target_pos, &tid) in toks.iter().enumerate().skip(start) {
             let row = &logits[(target_pos - 1) * vocab..target_pos * vocab];
             if tid < 0 || (tid as usize) >= vocab {
@@ -442,32 +468,20 @@ impl LoadedModel {
     }
 }
 
-fn target_refs(
-    t: &TargetModel,
-) -> (
-    &ArtifactWeightStore,
-    &DeviceWeight,
-    DrafterTargetMeta,
-    &DeviceWeight,
-) {
-    match t {
-        TargetModel::Qwen3_5(m) => (
-            &m.store,
-            &m.weights.output_head,
-            DrafterTargetMeta::from_qwen3_5(&m.config),
-            &m.weights.token_embedding,
-        ),
-        TargetModel::Qwen4(m) => (
-            &m.store,
-            &m.weights.output_head,
-            DrafterTargetMeta::from_qwen4(&m.config),
-            &m.weights.token_embedding,
-        ),
-        TargetModel::Inkling2(m) => (
-            &m.store,
-            &m.weights.output_head,
-            DrafterTargetMeta::from_inkling2(&m.config),
-            &m.weights.token_embedding,
-        ),
+impl TargetModel {
+    fn weights_ref(&self) -> (&ArtifactWeightStore, &DeviceWeight, &DeviceWeight) {
+        match self {
+            Self::Qwen3_5(m) => (&m.store, &m.weights.output_head, &m.weights.token_embedding),
+            Self::Qwen4(m) => (&m.store, &m.weights.output_head, &m.weights.token_embedding),
+            Self::Inkling2(m) => (&m.store, &m.weights.output_head, &m.weights.token_embedding),
+        }
+    }
+
+    fn drafter_meta(&self) -> DrafterTargetMeta {
+        match self {
+            Self::Qwen3_5(m) => DrafterTargetMeta::from_qwen3_5(&m.config),
+            Self::Qwen4(m) => DrafterTargetMeta::from_qwen4(&m.config),
+            Self::Inkling2(m) => DrafterTargetMeta::from_inkling2(&m.config),
+        }
     }
 }

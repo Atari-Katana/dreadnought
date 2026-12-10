@@ -12,6 +12,7 @@ pub mod drafter_taps;
 pub mod drafter_taps_ext;
 pub mod drafter_weights;
 pub mod error;
+pub mod forward_scratch;
 pub mod gdn_layer;
 pub mod gpu_exec;
 pub mod inkling2_config;

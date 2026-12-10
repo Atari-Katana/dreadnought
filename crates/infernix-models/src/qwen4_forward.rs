@@ -6,6 +6,7 @@ use std::path::Path;
 use infernix_artifact::peft_lora::PeftLoraAdapter;
 use infernix_artifact::reader::ArtifactReader;
 use infernix_core::cuda::{CudaContext, CudaStream, DeviceBuffer};
+use infernix_core::kv_format::KvCacheStorage;
 use infernix_ops::KernelCache;
 use infernix_ops::elementwise::embed_gather_bf16;
 use infernix_ops::norm_rope::RmsEpilogue;
@@ -25,7 +26,7 @@ use crate::qwen4_weights::{
     HyperConnectionWeights, PleWeights, QsaAttentionWeights, Qwen4MixerWeights, Qwen4Weights,
     bind_qwen4_weights,
 };
-use crate::weights_loader::ArtifactWeightStore;
+use crate::weights_loader::{ArtifactWeightStore, DeviceWeight};
 
 /// Active GPU sequence state for a running Qwen4 session.
 pub struct Qwen4State {
@@ -80,22 +81,32 @@ impl Qwen4Model {
     }
 
     pub fn new_state(&self, ctx: &CudaContext, max_seq_len: usize) -> ModelResult<Qwen4State> {
-        let mut kv_layers = Vec::new();
-        let mut gdn_layers = Vec::new();
+        self.new_state_with_kv(ctx, max_seq_len, KvCacheStorage::BFloat16)
+    }
+
+    pub fn new_state_with_kv(
+        &self,
+        ctx: &CudaContext,
+        max_seq_len: usize,
+        storage: KvCacheStorage,
+    ) -> ModelResult<Qwen4State> {
+        let (a, g) = (self.config.attention, self.config.gdn);
+        let (mut kv_layers, mut gdn_layers) = (Vec::new(), Vec::new());
         for &mk in &self.config.layer_types {
             match mk {
-                MixerKind::Attention => kv_layers.push(PagedKvLayer::alloc(
+                MixerKind::Attention => kv_layers.push(PagedKvLayer::alloc_with_storage(
                     ctx,
                     max_seq_len,
-                    self.config.attention.kv_heads as usize,
-                    self.config.attention.head_dim as usize,
+                    a.kv_heads as usize,
+                    a.head_dim as usize,
+                    storage,
                 )?),
                 MixerKind::Gdn => gdn_layers.push(GdnLayerState::alloc(
                     ctx,
-                    self.config.gdn.conv_channels() as usize,
-                    self.config.gdn.value_heads as usize,
-                    self.config.gdn.key_head_dim as usize,
-                    self.config.gdn.value_head_dim as usize,
+                    g.conv_channels() as usize,
+                    g.value_heads as usize,
+                    g.key_head_dim as usize,
+                    g.value_head_dim as usize,
                 )?),
             }
         }
@@ -132,28 +143,16 @@ impl Qwen4Model {
 
         let tok_dev = ex.upload_i32(tokens)?;
         let hidden0 = ex.alloc_bf16(t * h)?;
-        embed_gather_bf16(
-            ex.cache,
-            ctx,
-            stream,
-            self.weights.token_embedding.direct_ptr()?,
-            tok_dev.as_device_ptr(),
-            hidden0.as_device_ptr(),
-            t,
-            h,
-            self.config.vocab_size as usize,
+        gather_emb(
+            ex,
+            &self.weights.token_embedding,
+            &tok_dev,
+            &hidden0,
+            [t, h, self.config.vocab_size as usize],
         )?;
         let streams_buf = ex.alloc_bf16(t * sh)?;
-        init_streams_bf16(
-            ex.cache,
-            ctx,
-            stream,
-            hidden0.as_device_ptr(),
-            streams_buf.as_device_ptr(),
-            t,
-            s,
-            h,
-        )?;
+        let (h0p, sbp) = (hidden0.as_device_ptr(), streams_buf.as_device_ptr());
+        init_streams_bf16(ex.cache, ctx, stream, h0p, sbp, t, s, h)?;
 
         let pos1 = ex.upload_i32(
             &(state.past_len as i32..(state.past_len + t) as i32).collect::<Vec<_>>(),
@@ -169,23 +168,24 @@ impl Qwen4Model {
             self.run_hc_mix(
                 ex,
                 &layer.attn_hc,
-                &streams_buf,
-                &x_in,
+                [&streams_buf, &x_in],
                 Some(&inject_buf),
                 t,
             )?;
             let compact = self.config.compact_layer_indices[layer_idx] as usize;
             match &layer.mixer {
-                Qwen4MixerWeights::Attention(aw) => self.run_attention(
-                    ex,
-                    aw,
-                    &mut state.kv_layers[compact],
-                    &x_in,
-                    &pos1,
-                    state.past_len,
-                    t,
-                    &y_out,
-                )?,
+                Qwen4MixerWeights::Attention(aw) => {
+                    self.run_attention(
+                        ex,
+                        aw,
+                        &mut state.kv_layers[compact],
+                        &x_in,
+                        &pos1,
+                        state.past_len,
+                        t,
+                        &y_out,
+                    )?;
+                }
                 Qwen4MixerWeights::Gdn(gw) => {
                     let g = self.config.gdn;
                     let dims = GdnRunDims {
@@ -208,26 +208,23 @@ impl Qwen4Model {
                     )?;
                 }
             }
-            broadcast_streams_bf16(
-                ex.cache,
-                ctx,
-                stream,
-                y_out.as_device_ptr(),
-                inject_buf.as_device_ptr(),
-                streams_buf.as_device_ptr(),
-                t,
-                s,
-                h,
-            )?;
+            bcast_streams(ex, &y_out, &inject_buf, &streams_buf, [t, s, h])?;
 
-            self.run_hc_mix(ex, &layer.mlp_hc, &streams_buf, &x_in, Some(&inject_buf), t)?;
+            self.run_hc_mix(
+                ex,
+                &layer.mlp_hc,
+                [&streams_buf, &x_in],
+                Some(&inject_buf),
+                t,
+            )?;
             let mut sh_branch = layer.moe.shared.clone();
             sh_branch.score_gate = Some(layer.moe.shared_score.clone());
+            let mc = self.config.moe;
             let moe_opts = MoeDispatchOptions {
-                num_experts: self.config.moe.experts as usize,
-                top_k: self.config.moe.top_k as usize,
+                num_experts: mc.experts as usize,
+                top_k: mc.top_k as usize,
                 hidden_size: h,
-                intermediate_size: self.config.moe.intermediate as usize,
+                intermediate_size: mc.intermediate as usize,
                 use_sigmoid: false,
                 renorm: true,
                 route_scale: 1.0,
@@ -247,20 +244,16 @@ impl Qwen4Model {
                 t,
                 y_out.as_device_ptr(),
             )?;
-            broadcast_streams_bf16(
-                ex.cache,
-                ctx,
-                stream,
-                y_out.as_device_ptr(),
-                inject_buf.as_device_ptr(),
-                streams_buf.as_device_ptr(),
-                t,
-                s,
-                h,
-            )?;
+            bcast_streams(ex, &y_out, &inject_buf, &streams_buf, [t, s, h])?;
         }
 
-        self.run_hc_mix(ex, &self.weights.final_mixer, &streams_buf, &x_in, None, t)?;
+        self.run_hc_mix(
+            ex,
+            &self.weights.final_mixer,
+            [&streams_buf, &x_in],
+            None,
+            t,
+        )?;
         let v = self.config.vocab_size as usize;
         let logits = ex.alloc_f32(t * v)?;
         ex.project_f32(&self.weights.output_head, &x_in, t, &logits)?;
@@ -301,39 +294,15 @@ impl Qwen4Model {
                 .map(|tok| row_ids[tok * n_heads + head] as i32)
                 .collect();
             let id_dev = ex.upload_i32(&head_ids)?;
-            embed_gather_bf16(
-                ex.cache,
-                ex.ctx,
-                ex.stream,
-                table.direct_ptr()?,
-                id_dev.as_device_ptr(),
-                head_tmp.as_device_ptr(),
-                t,
-                hw,
-                table_rows,
-            )?;
+            gather_emb(ex, table, &id_dev, &head_tmp, [t, hw, table_rows])?;
             ex.scatter_2d(&head_tmp, &embed_buf, t, hw, ed, head * hw)?;
         }
         let val_proj = ex.alloc_bf16(t * h)?;
         ex.project(&ple.value_projection, &embed_buf, t, &val_proj)?;
-        let mut ones_raw = vec![0u8; t * s * 4];
-        let one_bytes = 1.0f32.to_le_bytes();
-        for ch in ones_raw.chunks_exact_mut(4) {
-            ch.copy_from_slice(&one_bytes);
-        }
+        let ones_raw: Vec<u8> = (0..t * s).flat_map(|_| 1.0f32.to_le_bytes()).collect();
         let mut inj = DeviceBuffer::alloc(ex.ctx, ones_raw.len())?;
         inj.copy_from_host(&ones_raw)?;
-        broadcast_streams_bf16(
-            ex.cache,
-            ex.ctx,
-            ex.stream,
-            val_proj.as_device_ptr(),
-            inj.as_device_ptr(),
-            streams.as_device_ptr(),
-            t,
-            s,
-            h,
-        )?;
+        bcast_streams(ex, &val_proj, &inj, streams, [t, s, h])?;
         ex.stream.synchronize()?;
         Ok(())
     }
@@ -342,11 +311,11 @@ impl Qwen4Model {
         &self,
         ex: GpuExec<'_>,
         hc: &HyperConnectionWeights,
-        streams: &DeviceBuffer,
-        x_out: &DeviceBuffer,
+        bufs: [&DeviceBuffer; 2],
         inject_out: Option<&DeviceBuffer>,
         t: usize,
     ) -> ModelResult<()> {
+        let [streams, x_out] = bufs;
         let h = self.config.hidden_size as usize;
         let s = self.config.hc.streams as usize;
         let rank = self.config.hc.rank as usize;
@@ -383,30 +352,17 @@ impl Qwen4Model {
         }
 
         let mix = ex.alloc_bf16(t * rank)?;
-        hc_gates_bf16(
-            ex.cache,
-            ex.ctx,
-            ex.stream,
-            z.as_device_ptr(),
-            mix.as_device_ptr(),
-            inject_out.map(|b| b.as_device_ptr()),
-            t,
-            rank,
-            s,
-        )?;
+        let inj_p = inject_out.map(DeviceBuffer::as_device_ptr);
+        let (zp, mp) = (z.as_device_ptr(), mix.as_device_ptr());
+        hc_gates_bf16(ex.cache, ex.ctx, ex.stream, zp, mp, inj_p, t, rank, s)?;
         let up = ex.alloc_bf16(t * sh)?;
         ex.project(&hc.up, &mix, t, &up)?;
-        hc_mix_collapse_bf16(
-            ex.cache,
-            ex.ctx,
-            ex.stream,
+        let (upp, rnp, xop) = (
             up.as_device_ptr(),
             rn.as_device_ptr(),
             x_out.as_device_ptr(),
-            t,
-            s,
-            h,
-        )?;
+        );
+        hc_mix_collapse_bf16(ex.cache, ex.ctx, ex.stream, upp, rnp, xop, t, s, h)?;
         ex.stream.synchronize()?;
         Ok(())
     }
@@ -423,37 +379,35 @@ impl Qwen4Model {
         t: usize,
         out: &DeviceBuffer,
     ) -> ModelResult<()> {
-        let a = self.config.attention;
+        let (a, r) = (self.config.attention, &self.config.rope);
         let (nh, nkv, hd) = (a.heads as usize, a.kv_heads as usize, a.head_dim as usize);
         let (qw, kw) = (nh * hd, nkv * hd);
-        let (q, k, gate, v) = (
+        let (q, k, gate, v, attn) = (
             ex.alloc_bf16(t * qw)?,
             ex.alloc_bf16(t * kw)?,
             ex.alloc_bf16(t * qw)?,
             ex.alloc_bf16(t * kw)?,
+            ex.alloc_bf16(t * qw)?,
         );
-        ex.project(&w.query, x_in, t, &q)?;
-        ex.project(&w.key, x_in, t, &k)?;
-        ex.project(&w.gate, x_in, t, &gate)?;
-        ex.project(&w.value, x_in, t, &v)?;
-        ex.rmsnorm(
-            &q,
-            w.query_norm.direct_ptr()?,
-            &q,
-            t * nh,
-            hd,
-            self.config.rms_norm_eps,
-            RmsEpilogue::Offset,
-        )?;
-        ex.rmsnorm(
-            &k,
-            w.key_norm.direct_ptr()?,
-            &k,
-            t * nkv,
-            hd,
-            self.config.rms_norm_eps,
-            RmsEpilogue::Offset,
-        )?;
+        for (wt, dst) in [
+            (&w.query, &q),
+            (&w.key, &k),
+            (&w.gate, &gate),
+            (&w.value, &v),
+        ] {
+            ex.project(wt, x_in, t, dst)?;
+        }
+        for (buf, wt, rows) in [(&q, &w.query_norm, t * nh), (&k, &w.key_norm, t * nkv)] {
+            ex.rmsnorm(
+                buf,
+                wt.direct_ptr()?,
+                buf,
+                rows,
+                hd,
+                self.config.rms_norm_eps,
+                RmsEpilogue::Offset,
+            )?;
+        }
         ex.apply_rope(
             pos1,
             None,
@@ -463,12 +417,10 @@ impl Qwen4Model {
             nh,
             nkv,
             hd,
-            self.config.rope.rotary_dim as usize,
-            self.config.rope.theta,
-            self.config.rope.mrope_section,
+            r.rotary_dim as usize,
+            r.theta,
+            r.mrope_section,
         )?;
-
-        let attn = ex.alloc_bf16(t * qw)?;
         kv.append_and_attend(
             ex.cache,
             ex.ctx,
@@ -489,4 +441,30 @@ impl Qwen4Model {
         ex.stream.synchronize()?;
         Ok(())
     }
+}
+
+fn gather_emb(
+    ex: GpuExec<'_>,
+    tbl: &DeviceWeight,
+    ids: &DeviceBuffer,
+    out: &DeviceBuffer,
+    d: [usize; 3],
+) -> ModelResult<()> {
+    let (p, i, o) = (tbl.direct_ptr()?, ids.as_device_ptr(), out.as_device_ptr());
+    Ok(embed_gather_bf16(
+        ex.cache, ex.ctx, ex.stream, p, i, o, d[0], d[1], d[2],
+    )?)
+}
+
+fn bcast_streams(
+    ex: GpuExec<'_>,
+    y: &DeviceBuffer,
+    inj: &DeviceBuffer,
+    st: &DeviceBuffer,
+    d: [usize; 3],
+) -> ModelResult<()> {
+    let (yp, ip, sp) = (y.as_device_ptr(), inj.as_device_ptr(), st.as_device_ptr());
+    Ok(broadcast_streams_bf16(
+        ex.cache, ex.ctx, ex.stream, yp, ip, sp, d[0], d[1], d[2],
+    )?)
 }

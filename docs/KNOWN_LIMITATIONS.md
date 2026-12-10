@@ -1,6 +1,6 @@
 # Known Limitations & Honest Engineering Disclosure
 
-The workspace compiles natively on Linux (`dev` and `release`) and passes cross-compilation checks on Windows GNU (`cargo check --workspace --all-targets --target x86_64-pc-windows-gnu`, `exit 0`), passes **36 test suites (98 passed, 0 failed)** on `NVIDIA GeForce RTX 5060 Ti`, and contains zero placeholder implementations. The remaining scope items are external verification gates or upstream design boundaries:
+The workspace compiles natively on Linux (`dev` and `release`) and passes cross-compilation checks on Windows GNU (`cargo check --workspace --all-targets --target x86_64-pc-windows-gnu`, `exit 0`), passes **37 integration suites (+ unit tests; 100 passed, 0 failed, 0 ignored)** on `NVIDIA GeForce RTX 5060 Ti`, and contains zero placeholder implementations. The remaining scope items are external verification gates or upstream design boundaries:
 
 1. **Multi-GB & Unstaged Checkpoints**:
    - Pure native Rust HF -> `.infernix` v3 conversion (`infernix-tools convert-safetensors`, zero Python `<REF>/tools/convert`) and end-to-end RTX 5060 Ti GPU execution were verified on `SoftMaxRD/Qwen3.5-0.8B-Kurdish-Sorani` (`1.60 GiB` converted v3 artifact, `515` tensors + `5` resources, `infernix-serve --plan`, `infernix` greedy CLI, `infernix-perplexity`, and `infernix-certify` `mean_kl=0.00000000`).
@@ -10,7 +10,8 @@ The workspace compiles natively on Linux (`dev` and `release`) and passes cross-
    - Vanilla `SpeculativeBackend::DFlash` and `Qwen4` `Mtp` explicitly return `ModelError::UnsupportedArchitecture`.
 3. **Windows Host Execution**:
    - Full `#[cfg(windows)]` backends are implemented (`direct_io_win.rs`, Win32 `GlobalMemoryStatusEx`/`K32GetProcessMemoryInfo`, `GetSystemTimes`, `OpenProcess`/`GetExitCodeProcess`/`TerminateProcess`, `.exe` sibling lookup, drive enumeration, `render_launch_script_ps1`, `pdfium.dll`) and pass `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu` + Windows `-D warnings` Clippy cleanly. Physical Windows GPU runtime execution was not run on this Linux workstation.
-4. **C++20/CUDA Baseline & External `llama-perplexity` Cross-Binary Gap**:
-   - User-space CUDA Toolkit `13.4.3` (`V13.4.92`) was installed at `~/.local/cuda-13.4` and verified on RTX 5060 Ti with default GCC `16.2.1` (`DEFAULT_GPP=PASS`), unblocking `<REF>` CMake configuration, but full C++ vs. Rust side-by-side timing and KLD comparison has not yet been executed.
+4. **C++20/CUDA Baseline & Artifact Schema Parity Notes**:
+   - Out-of-tree C++ `<REF>` (`infernix`, `infernix-perplexity`, `infernix-certify`, `858/858` Ninja steps, `0` warnings) compiled cleanly with user-space CUDA `13.4.3` (`V13.4.92`) and GCC `16.2.1`.
+   - Testing C++ against `SoftMaxRD/Qwen3.5-0.8B` established that: (a) `<REF>`'s C++ `weight_input.cpp:172-203` only supports `H=5120` (27B), `2048` (35B-A3B), and `3072` (122B-A10B), aborting on `H=1024` (`0.8B`) with `unsupported logical projection geometry` while Rust runs `0.8B` natively across all 8 `--kv-dtype` modes (`48.2–88.7 tok/s`); and (b) `<REF>` requires `Use` directory records and fused parent tensors that Rust `convert-safetensors` currently omits (`uses: 0`, all `183` unfused text bindings identical byte-for-byte). Side-by-side `27B`/`35B-A3B` timing/KLD awaits multi-GB weights.
 5. **Architectural Scope Boundaries**:
    - Tool calls are returned to the client for external execution; launcher ablation training invokes external PyTorch `ablate.py`; `infernix-certify --threads N` parses/validates thread counts while host KLD scoring executes single-threaded.

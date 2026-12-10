@@ -5,7 +5,8 @@ use std::path::Path;
 use infernix_artifact::ablate_sidecar::AblateSidecar;
 use infernix_artifact::peft_lora::PeftLoraAdapter;
 use infernix_artifact::reader::ArtifactReader;
-use infernix_core::cuda::{CudaContext, CudaStream, DeviceBuffer};
+use infernix_core::cuda::{CudaContext, CudaStream};
+use infernix_core::kv_format::KvCacheStorage;
 use infernix_ops::KernelCache;
 use infernix_ops::adapters::direction_cut_bf16;
 use infernix_ops::elementwise::embed_gather_bf16;
@@ -13,11 +14,14 @@ use infernix_ops::norm_rope::RmsEpilogue;
 
 use crate::ablate::upload_ablate_cuts;
 use crate::error::{ModelError, ModelResult};
+use crate::forward_scratch::ForwardScratch;
 use crate::gdn_layer::{GdnLayerState, GdnRunDims, run_gdn_layer};
 use crate::gpu_exec::GpuExec;
 use crate::kv_state::PagedKvLayer;
 use crate::load_options::LoadOptions;
-use crate::moe_dispatch::{MoeDispatchOptions, SharedMoeBranch, run_sparse_moe, run_swiglu_mlp};
+use crate::moe_dispatch::{
+    MoeDispatchOptions, SharedMoeBranch, run_sparse_moe, run_swiglu_mlp_fused,
+};
 use crate::qwen3_5_config::{FfnConfig, MixerKind, Qwen3_5Config, parse_qwen3_5_config};
 use crate::qwen3_5_weights::{
     AttentionWeights, FfnWeights, MixerWeights, Qwen3_5Weights, bind_qwen3_5_weights,
@@ -28,6 +32,7 @@ use crate::weights_loader::ArtifactWeightStore;
 pub struct Qwen3_5State {
     pub kv_layers: Vec<PagedKvLayer>,
     pub gdn_layers: Vec<GdnLayerState>,
+    pub scratch: ForwardScratch,
     pub past_len: usize,
 }
 
@@ -79,17 +84,27 @@ impl Qwen3_5Model {
     }
 
     pub fn new_state(&self, ctx: &CudaContext, max_seq_len: usize) -> ModelResult<Qwen3_5State> {
+        self.new_state_with_kv(ctx, max_seq_len, KvCacheStorage::BFloat16)
+    }
+
+    pub fn new_state_with_kv(
+        &self,
+        ctx: &CudaContext,
+        max_seq_len: usize,
+        storage: KvCacheStorage,
+    ) -> ModelResult<Qwen3_5State> {
         let mut kv_layers = Vec::new();
         let mut gdn_layers = Vec::new();
         for &mk in &self.config.text.layer_types {
             match mk {
                 MixerKind::FullAttention => {
                     let a = self.config.text.attention.unwrap();
-                    kv_layers.push(PagedKvLayer::alloc(
+                    kv_layers.push(PagedKvLayer::alloc_with_storage(
                         ctx,
                         max_seq_len,
                         a.num_key_value_heads as usize,
                         a.head_dim as usize,
+                        storage,
                     )?);
                 }
                 MixerKind::LinearAttention => {
@@ -107,6 +122,7 @@ impl Qwen3_5Model {
         Ok(Qwen3_5State {
             kv_layers,
             gdn_layers,
+            scratch: ForwardScratch::new(ctx)?,
             past_len: 0,
         })
     }
@@ -131,45 +147,42 @@ impl Qwen3_5Model {
         };
         let t = tokens.len();
         let cfg = &self.config.text;
-        let h = cfg.hidden_size as usize;
-
-        let tok_dev = ex.upload_i32(tokens)?;
-        let hidden = ex.alloc_bf16(t * h)?;
+        let (h, v) = (cfg.hidden_size as usize, cfg.vocab_size as usize);
+        let sc = &mut state.scratch;
+        sc.ensure_forward(ctx, stream, t, h, v)?;
+        ForwardScratch::upload_i32(&mut sc.tok_i32, ctx, stream, tokens)?;
         embed_gather_bf16(
             ex.cache,
             ctx,
             stream,
             self.weights.token_embedding.direct_ptr()?,
-            tok_dev.as_device_ptr(),
-            hidden.as_device_ptr(),
+            sc.tok_i32.as_device_ptr(),
+            sc.hidden_bf16.as_device_ptr(),
             t,
             h,
-            cfg.vocab_size as usize,
+            v,
         )?;
 
-        let pos1_dev = ex.upload_i32(
-            &(state.past_len as i32..(state.past_len + t) as i32).collect::<Vec<_>>(),
-        )?;
-        let pos3_dev = match positions_3d {
-            Some(p3) if p3.len() == 3 * t => Some(ex.upload_i32(p3)?),
+        let pos_vec: Vec<i32> = (state.past_len as i32..(state.past_len + t) as i32).collect();
+        ForwardScratch::upload_i32(&mut sc.pos1_i32, ctx, stream, &pos_vec)?;
+        let has_pos3 = match positions_3d {
+            Some(p3) if p3.len() == 3 * t => {
+                ForwardScratch::upload_i32(&mut sc.pos3_i32, ctx, stream, p3)?;
+                true
+            }
             Some(_) => {
                 return Err(ModelError::InvalidInput(
                     "positions_3d length != 3 * tokens".into(),
                 ));
             }
-            None => None,
+            None => false,
         };
 
-        let (normed, mix_out, ffn_out) = (
-            ex.alloc_bf16(t * h)?,
-            ex.alloc_bf16(t * h)?,
-            ex.alloc_bf16(t * h)?,
-        );
         for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
             ex.rmsnorm(
-                &hidden,
+                &sc.hidden_bf16,
                 layer.input_norm.direct_ptr()?,
-                &normed,
+                &sc.normed_bf16,
                 t,
                 h,
                 cfg.rms_norm_eps,
@@ -181,12 +194,10 @@ impl Qwen3_5Model {
                     ex,
                     aw,
                     &mut state.kv_layers[compact],
-                    &normed,
-                    &pos1_dev,
-                    pos3_dev.as_ref(),
+                    sc,
+                    has_pos3,
                     state.past_len,
                     t,
-                    &mix_out,
                 )?,
                 MixerWeights::Gdn(gw) => {
                     let g = cfg.gdn.unwrap();
@@ -204,19 +215,19 @@ impl Qwen3_5Model {
                         gw,
                         &mut state.gdn_layers[compact],
                         dims,
-                        &normed,
+                        &sc.normed_bf16,
                         t,
-                        &mix_out,
+                        &sc.mix_out_bf16,
                     )?;
                 }
             }
-            ex.residual_add(&hidden, &mix_out, &hidden, t * h)?;
+            ex.residual_add(&sc.hidden_bf16, &sc.mix_out_bf16, &sc.hidden_bf16, t * h)?;
             if apply_ablate && let Some(cut) = &layer.ablate_cut {
                 direction_cut_bf16(
                     ex.cache,
                     ctx,
                     stream,
-                    hidden.as_device_ptr(),
+                    sc.hidden_bf16.as_device_ptr(),
                     cut.unit_dir_f32.as_device_ptr(),
                     t,
                     h,
@@ -225,9 +236,9 @@ impl Qwen3_5Model {
             }
 
             ex.rmsnorm(
-                &hidden,
+                &sc.hidden_bf16,
                 layer.post_attention_norm.direct_ptr()?,
-                &normed,
+                &sc.normed_bf16,
                 t,
                 h,
                 cfg.rms_norm_eps,
@@ -235,18 +246,25 @@ impl Qwen3_5Model {
             )?;
             match (&layer.ffn, cfg.ffn) {
                 (FfnWeights::Dense(mlp), FfnConfig::Dense(dc)) => {
-                    run_swiglu_mlp(
+                    let added = run_swiglu_mlp_fused(
                         ex.cache,
                         ctx,
                         stream,
-                        normed.as_device_ptr(),
+                        sc.normed_bf16.as_device_ptr(),
                         mlp,
                         t,
                         dc.intermediate_size as usize,
                         0.0,
                         0.0,
-                        ffn_out.as_device_ptr(),
+                        &mut sc.mlp_gate_bf16,
+                        &mut sc.mlp_up_bf16,
+                        &mut sc.mlp_act_bf16,
+                        sc.ffn_out_bf16.as_device_ptr(),
+                        Some(sc.hidden_bf16.as_device_ptr()),
                     )?;
+                    if !added {
+                        ex.residual_add(&sc.hidden_bf16, &sc.ffn_out_bf16, &sc.hidden_bf16, t * h)?;
+                    }
                 }
                 (FfnWeights::Moe(mw), FfnConfig::Moe(mc)) => {
                     let sh = SharedMoeBranch {
@@ -268,35 +286,38 @@ impl Qwen3_5Model {
                         ex.cache,
                         ctx,
                         stream,
-                        normed.as_device_ptr(),
+                        sc.normed_bf16.as_device_ptr(),
                         &mw.router,
                         None,
                         &mw.experts,
                         Some(&sh),
                         opts,
                         t,
-                        ffn_out.as_device_ptr(),
+                        sc.ffn_out_bf16.as_device_ptr(),
                     )?;
+                    ex.residual_add(&sc.hidden_bf16, &sc.ffn_out_bf16, &sc.hidden_bf16, t * h)?;
                 }
                 _ => unreachable!("validated matching FFN weights/config"),
             }
-            ex.residual_add(&hidden, &ffn_out, &hidden, t * h)?;
         }
 
         ex.rmsnorm(
-            &hidden,
+            &sc.hidden_bf16,
             self.weights.final_norm.direct_ptr()?,
-            &normed,
+            &sc.normed_bf16,
             t,
             h,
             cfg.rms_norm_eps,
             RmsEpilogue::Offset,
         )?;
-        let v = cfg.vocab_size as usize;
-        let logits = ex.alloc_f32(t * v)?;
-        ex.project_f32(&self.weights.output_head, &normed, t, &logits)?;
+        ex.project_f32(
+            &self.weights.output_head,
+            &sc.normed_bf16,
+            t,
+            &sc.logits_f32,
+        )?;
         state.past_len += t;
-        ex.download_f32(&logits, t * v)
+        ex.download_f32(&state.scratch.logits_f32, t * v)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -305,12 +326,10 @@ impl Qwen3_5Model {
         ex: GpuExec<'_>,
         w: &AttentionWeights,
         kv: &mut PagedKvLayer,
-        normed: &DeviceBuffer,
-        pos1: &DeviceBuffer,
-        pos3: Option<&DeviceBuffer>,
+        sc: &mut ForwardScratch,
+        has_pos3: bool,
         past_len: usize,
         t: usize,
-        out: &DeviceBuffer,
     ) -> ModelResult<()> {
         let cfg = &self.config.text;
         let a = cfg.attention.unwrap();
@@ -321,41 +340,36 @@ impl Qwen3_5Model {
             a.head_dim as usize,
         );
         let (qw, kw) = (nh * hd, nkv * hd);
+        sc.ensure_attn(ex.ctx, ex.stream, t, qw, kw)?;
 
-        let (q, k, gate, v) = (
-            ex.alloc_bf16(t * qw)?,
-            ex.alloc_bf16(t * kw)?,
-            ex.alloc_bf16(t * qw)?,
-            ex.alloc_bf16(t * kw)?,
-        );
-        ex.project(&w.query, normed, t, &q)?;
-        ex.project(&w.key, normed, t, &k)?;
-        ex.project(&w.gate, normed, t, &gate)?;
-        ex.project(&w.value, normed, t, &v)?;
+        ex.project(&w.query, &sc.normed_bf16, t, &sc.q_bf16)?;
+        ex.project(&w.key, &sc.normed_bf16, t, &sc.k_bf16)?;
+        ex.project(&w.gate, &sc.normed_bf16, t, &sc.gate_bf16)?;
+        ex.project(&w.value, &sc.normed_bf16, t, &sc.v_bf16)?;
 
         ex.rmsnorm(
-            &q,
+            &sc.q_bf16,
             w.query_norm.direct_ptr()?,
-            &q,
+            &sc.q_bf16,
             t * nh,
             hd,
             cfg.rms_norm_eps,
             RmsEpilogue::Offset,
         )?;
         ex.rmsnorm(
-            &k,
+            &sc.k_bf16,
             w.key_norm.direct_ptr()?,
-            &k,
+            &sc.k_bf16,
             t * nkv,
             hd,
             cfg.rms_norm_eps,
             RmsEpilogue::Offset,
         )?;
         ex.apply_rope(
-            pos1,
-            pos3,
-            &q,
-            &k,
+            &sc.pos1_i32,
+            has_pos3.then_some(&sc.pos3_i32),
+            &sc.q_bf16,
+            &sc.k_bf16,
             t,
             nh,
             nkv,
@@ -365,15 +379,14 @@ impl Qwen3_5Model {
             rc.mrope_section,
         )?;
 
-        let attn = ex.alloc_bf16(t * qw)?;
         kv.append_and_attend(
             ex.cache,
             ex.ctx,
             ex.stream,
-            q.as_device_ptr(),
-            k.as_device_ptr(),
-            v.as_device_ptr(),
-            attn.as_device_ptr(),
+            sc.q_bf16.as_device_ptr(),
+            sc.k_bf16.as_device_ptr(),
+            sc.v_bf16.as_device_ptr(),
+            sc.attn_bf16.as_device_ptr(),
             past_len,
             t,
             nh,
@@ -381,9 +394,7 @@ impl Qwen3_5Model {
             0,
             None,
         )?;
-        ex.sigmoid_mul(&attn, &gate, &attn, t * qw)?;
-        ex.project(&w.output, &attn, t, out)?;
-        ex.stream.synchronize()?;
-        Ok(())
+        ex.sigmoid_mul(&sc.attn_bf16, &sc.gate_bf16, &sc.attn_bf16, t * qw)?;
+        ex.project(&w.output, &sc.attn_bf16, t, &sc.mix_out_bf16)
     }
 }

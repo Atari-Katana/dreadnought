@@ -66,12 +66,44 @@ impl Engine {
         let host_snap = host_memory_snapshot()?;
         let meta = inspect_artifact_metadata(artifact_path)?;
 
+        let kv_page_group_bytes = infernix_artifact::reader::ArtifactReader::open(artifact_path)
+            .ok()
+            .and_then(|r| {
+                let cfg = &r.directory().components.get("text")?.config;
+                let hd = cfg
+                    .get("head_dim")?
+                    .as_i64()
+                    .and_then(|h| i32::try_from(h).ok())?;
+                if hd <= 0 {
+                    return None;
+                }
+                let layout =
+                    infernix_core::kv_format::paged_kv_storage_layout(opts.kv_format, hd).ok()?;
+                let nkv = cfg.get("num_key_value_heads")?.as_u64()? as usize;
+                let attn_layers = cfg
+                    .get("layer_types")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|t| t.as_str() == Some("full_attention"))
+                            .count()
+                    })
+                    .unwrap_or_else(|| {
+                        cfg.get("num_hidden_layers")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1) as usize
+                    })
+                    .max(1);
+                Some(attn_layers * nkv * 64 * layout.physical_bytes_per_token_head())
+            })
+            .unwrap_or(4 << 20);
+
         let curve = SequenceCapacityCurve {
             main_page_tokens: 64,
             minimum_main_page_groups: 1,
             maximum_main_page_groups: (meta.max_position_embeddings / 64).max(1),
             minimum_device_reservation_bytes: 16 << 20,
-            bytes_per_additional_main_page_group: 4 << 20,
+            bytes_per_additional_main_page_group: kv_page_group_bytes,
         };
         let planned_dev_weights = planned_start_device_bytes(&[meta.weights_bytes]);
         let free_after_weights =
@@ -139,6 +171,7 @@ impl Engine {
             purpose: opts.purpose,
             lora: opts.lora.clone(),
             ablate: opts.ablate.clone(),
+            reference_kv: opts.kv_format,
             speculative: opts.speculative.backend,
             proposal_head: opts.speculative.proposal_head,
             draft_model: opts.speculative.draft_model.clone(),

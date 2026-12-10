@@ -6,6 +6,7 @@ use half::bf16;
 use infernix_artifact::peft_lora::PeftLoraAdapter;
 use infernix_artifact::reader::ArtifactReader;
 use infernix_core::cuda::{CudaContext, CudaDriver, CudaStream, DeviceBuffer};
+use infernix_core::kv_format::KvCacheStorage;
 use infernix_ops::KernelCache;
 use infernix_ops::adapters::tanh_softcap_f32;
 use infernix_ops::elementwise::embed_gather_bf16;
@@ -65,14 +66,24 @@ impl Inkling2Model {
     }
 
     pub fn new_state(&self, ctx: &CudaContext, max_seq_len: usize) -> ModelResult<Inkling2State> {
+        self.new_state_with_kv(ctx, max_seq_len, KvCacheStorage::BFloat16)
+    }
+
+    pub fn new_state_with_kv(
+        &self,
+        ctx: &CudaContext,
+        max_seq_len: usize,
+        storage: KvCacheStorage,
+    ) -> ModelResult<Inkling2State> {
         let visits = self.config.text.visits() as usize;
         let mut kv_layers = Vec::with_capacity(visits);
         for _ in 0..visits {
-            kv_layers.push(PagedKvLayer::alloc(
+            kv_layers.push(PagedKvLayer::alloc_with_storage(
                 ctx,
                 max_seq_len,
                 self.config.text.kv_heads as usize,
                 self.config.text.head_dim as usize,
+                storage,
             )?);
         }
         Ok(Inkling2State {

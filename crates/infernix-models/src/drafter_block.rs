@@ -1,7 +1,6 @@
 //! Block-parallel neural drafter execution for DFlash2, DSpark, and DSpine.
 
 use infernix_core::cuda::{CudaContext, CudaStream, DeviceBuffer};
-use infernix_core::kv_format::PAGED_KV_PAGE_SIZE;
 use infernix_ops::attention_kv::kv_cache_append_bf16;
 use infernix_ops::elementwise::embed_gather_bf16;
 use infernix_ops::norm_rope::{RmsEpilogue, rope_1d_bf16};
@@ -13,14 +12,14 @@ use crate::drafter_tail::run_tail;
 use crate::drafter_weights::{BlockDrafterWeights, DrafterModel, DrafterState, DrafterTailWeights};
 use crate::error::{ModelError, ModelResult};
 use crate::gpu_exec::GpuExec;
-use crate::kv_state::PagedKvLayer;
+pub use crate::kv_state::{KvLayerSnapshot, capture_kv_layers, restore_kv_layers};
 use crate::moe_dispatch::run_swiglu_mlp;
 use crate::weights_loader::DeviceWeight;
 
 #[derive(Debug, Clone)]
 pub struct DrafterHostSnapshot {
     pub ctx_len: usize,
-    pub kv_layers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub kv_layers: Vec<KvLayerSnapshot>,
     pub last_target_hidden: Option<Vec<u8>>,
     pub f_ring: Option<Vec<u8>>,
 }
@@ -31,42 +30,6 @@ pub fn copy_buf_host(b: &DeviceBuffer) -> ModelResult<Vec<u8>> {
         b.copy_to_host(&mut v)?;
     }
     Ok(v)
-}
-
-pub fn capture_kv_layers(
-    kvs: &[PagedKvLayer],
-    past_len: usize,
-) -> ModelResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let pgs = PAGED_KV_PAGE_SIZE as usize;
-    let mut out = Vec::with_capacity(kvs.len());
-    for l in kvs {
-        let pgs_n = if past_len == 0 {
-            0
-        } else {
-            past_len.div_ceil(pgs).min(l.max_pages)
-        };
-        let n = pgs_n * l.n_kv_heads * pgs * l.head_dim * 2;
-        let (mut kb, mut vb) = (vec![0u8; n], vec![0u8; n]);
-        if n > 0 {
-            l.k_cache.copy_to_host(&mut kb)?;
-            l.v_cache.copy_to_host(&mut vb)?;
-        }
-        out.push((kb, vb));
-    }
-    Ok(out)
-}
-
-pub fn restore_kv_layers(kvs: &mut [PagedKvLayer], src: &[(Vec<u8>, Vec<u8>)]) -> ModelResult<()> {
-    if kvs.len() != src.len() {
-        return Err(ModelError::InvalidInput("KV layer count mismatch".into()));
-    }
-    for (dst, (kb, vb)) in kvs.iter_mut().zip(src.iter()) {
-        if !kb.is_empty() {
-            dst.k_cache.copy_from_host(kb)?;
-            dst.v_cache.copy_from_host(vb)?;
-        }
-    }
-    Ok(())
 }
 
 impl DrafterState {
@@ -208,7 +171,7 @@ fn emb(
     hv: [usize; 2],
 ) -> ModelResult<()> {
     let (td, wp) = (ex.upload_i32(ids)?, w.direct_ptr()?);
-    Ok(embed_gather_bf16(
+    embed_gather_bf16(
         ex.cache,
         ex.ctx,
         ex.stream,
@@ -218,7 +181,9 @@ fn emb(
         ids.len(),
         hv[0],
         hv[1],
-    )?)
+    )?;
+    ex.stream.synchronize()?;
+    Ok(())
 }
 fn bfs<const N: usize>(ex: GpuExec<'_>, n: usize) -> ModelResult<[DeviceBuffer; N]> {
     let mut v = Vec::with_capacity(N);

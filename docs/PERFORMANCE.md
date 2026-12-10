@@ -25,6 +25,23 @@ All benchmarks below were measured directly on release builds (`cargo build --re
 - At `M=32` (`32x4096 @ 4096x4096^T`), throughput improved from **`1.5435 TFLOP/s`** (`0.6956 ms/iter`, `48.99 GB/s`) with the scalar warp kernel to **`20.9811 TFLOP/s`** (`0.0512 ms/iter`, `665.91 GB/s`) with `linear_bf16_tiled_kernel` — a **`13.59x`** speedup.
 - `M=128` reaches **`25.1283 TFLOP/s`** (`0.1709 ms/iter`), confirming compute-bound Tensor Core scaling on `sm_120a`.
 
+## End-to-End Inference (`SoftMaxRD/Qwen3.5-0.8B-Kurdish-Sorani`, RTX 5060 Ti)
+
+Pure native Rust `infernix-tools convert-safetensors` (`515` tensors + `5` resources, `1.60 GiB` `.infernix` v3) after enabling reusable `ForwardScratch`, fused `linear_add` (+ `linear_swiglu` on contiguous pairs), and live quantized KV kernels:
+
+- **`infernix` (`--prompt "Hello" --max-new 32 --greedy`)**:
+  - `bf16` (cold NVRTC JIT): `4.17 s` (`7.7 tok/s`); warmed `bf16`: `664.5 ms` (**`48.2 tok/s`**)
+  - `fp8` (first quant KV JIT): `2.85 s` (`11.2 tok/s`)
+  - `int8`: `360.9 ms` (**`88.7 tok/s`**) — bit-equivalent Python continuation to `bf16`
+  - `bf16p`: `363.3 ms` (**`88.1 tok/s`**) — identical output to `bf16`
+  - `nvfp4`: `373.8 ms` (**`85.6 tok/s`**)
+  - `k4v2`: `374.5 ms` (**`85.4 tok/s`**)
+  - `k8v4`: `383.0 ms` (**`83.5 tok/s`**)
+  - `vq2`: `386.5 ms` (**`82.8 tok/s`**)
+- **`infernix-perplexity` (`294` scored tokens, `--context 128 --stride 64`)**:
+  - `--kv-dtype bf16`: `mean_nll=5.156098`, `perplexity=173.486111`, `1.59 s`
+  - `--kv-dtype fp8`: `mean_nll=5.152322`, `perplexity=172.832342`, `1.37 s`
+
 ## Synthetic End-to-End Inference (`target/release/infernix`)
 
 - Model: Synthetic `Qwen3_5ForCausalLM` v3 (2 layers: 1x `linear_attention` GDN + 1x `full_attention`, `hidden_size=16`, `vocab_size=32`, BF16)
@@ -32,10 +49,10 @@ All benchmarks below were measured directly on release builds (`cargo build --re
 - Greedy baseline: **`136.5 ms`** (**`234.4 tok/s`**)
 - With `--spec auto` (lossless N-gram suffix speculative decoding; identical 32 output token IDs): **`83.9 ms`** (**`381.6 tok/s`**, **`1.63x`** speedup)
 
-## Original C++20/CUDA Reference Baseline Status
+## Original C++20/CUDA 13.4 Reference Build & Head-to-Head Probe
 
-Direct side-by-side runtime benchmarking against the original C++20/CUDA reference repository was **not performed** on this workstation because out-of-tree CMake configuration (`cmake -S <REF> -B /tmp/ref_cmake_probe -G Ninja`) fails under the local toolchain, and all reference benchmarks in `bench/cmake/InfernixBenchmarks.cmake` link against the main `infernix_ops` target:
+Out-of-tree C++ reference build (`cmake -S <REF> -B /home/davidjackson/.cache/ref-cpp-build -G Ninja`) with user-space CUDA Toolkit `13.4.3` (`nvcc V13.4.92`), GCC `16.2.1`, and staged Fedora 44 `-devel` headers (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`, `libjpeg-turbo`, system `libcurl`) **succeeded cleanly**: `858/858` Ninja targets compiled with `0` warnings / `0` errors in `13:42.47` (`build id: 262596f`).
 
-1. **Host compiler mismatch (`GNU 16.2.1` vs `nvcc 12.9`)**: CMake fails at `CMakeLists.txt:15 (project)` during `CMakeDetermineCompilerId` with `host_config.h:143:2: error: #error -- unsupported GNU version! gcc versions later than 14 are not supported!`. Passing `-DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler"` still fails during compiler ID with 100 errors in `/usr/include/c++/16/type_traits`.
-2. **Minimum CUDA toolkit gate (`13.4+` vs `12.9`)**: `CMakeLists.txt:21-27` explicitly rejects `CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.4` with `FATAL_ERROR` because pre-13.4 toolkits do not support the reference's `sm_120a` CUTLASS/CUDA 13.4 kernels safely.
-3. **Multi-GB weights**: Pure native Rust `convert-safetensors` + real `0.8B` (`1.60 GiB` converted) `Qwen3.5` checkpoint inference was verified end-to-end on RTX 5060 Ti, but no multi-GB `9B+` HuggingFace `.infernix` checkpoint is staged locally (and user-space CUDA `13.4.3` at `~/.local/cuda-13.4` was installed after the pre-install CMake probe below).
+1. **Pure-Rust `.infernix` interoperability with C++ `<REF>`**: Comparing Rust `model.infernix` (`515` tensors, `uses: 0`) against `<REF>` `tools.convert` `ref_model.infernix` (`253` objects, `363` bindings, `229` uses) showed all `183` unfused text bindings matched byte-for-byte, while C++ runtime planning requires `Use` directory records and fused parent tensors (`missing Use text/output_head@text/final_hidden`).
+2. **C++ `<REF>` architectural check on `Qwen3.5-0.8B` (`H=1024`)**: Even with `<REF>`'s own `ref_model.infernix`, C++ `infernix`, `infernix-perplexity`, and `infernix-certify` loaded `1.88 GiB` (`441–473 ms`, `3.96–4.25 GiB/s`) and aborted at frontend initialization (`error: text/layers/0: input projection: unsupported logical projection geometry`). `<REF>/src/ops/weight_input.cpp:172-203` hardcodes only three Qwen3.5 geometries (`H=5120` 27B, `H=2048` 35B-A3B, `H=3072` 122B-A10B), whereas the Rust runtime executes `H=1024` natively.
+3. **Multi-GB checkpoints (`27B`/`35B-A3B`)**: Side-by-side C++ vs. Rust timing at `H=2048`/`5120` was not measured because no multi-GB checkpoints are staged locally.
