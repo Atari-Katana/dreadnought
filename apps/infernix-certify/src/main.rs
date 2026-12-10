@@ -60,11 +60,11 @@ fn wjson(p: impl AsRef<Path>, v: &impl Serialize) -> Result<(), String> {
 
 fn usage(b: &str) -> String {
     format!(
-        "usage:\n  {b} reference <model.infernix> --text FILE --out REF.json [--format iqs|llama-kld] [--context N] [--chunks N] [--top-k N] [--device N]\n  \
-         {b} prefill|decode|verify <model.infernix> --reference REF.json [--out PREFIX] [--kv-dtype K] [--logits-dtype fp32|bf16] [--reproducible] [--device N]\n  \
-         {b} llama-base <model.infernix> --out FILE (--text FILE | --tokens-from BASE) [--context N] [--chunks N] [--device N]\n  \
+        "usage:\n  {b} reference <model.infernix> --text FILE --out REF.json [--format iqs|llama-kld] [--context N] [--chunks N] [--top-k N] [--device N] [--threads N]\n  \
+         {b} prefill|decode|verify <model.infernix> --reference REF.json [--out PREFIX] [--kv-dtype K] [--logits-dtype fp32|bf16] [--reproducible] [--device N] [--threads N]\n  \
+         {b} llama-base <model.infernix> --out FILE (--text FILE | --tokens-from BASE) [--context N] [--chunks N] [--kv-dtype K] [--logits-dtype fp32|bf16] [--device N] [--threads N]\n  \
          {b} llama-compare --llama-base FILE --logits OTHER --out PREFIX\n  \
-         {b} llama-rows --llama-base FILE --rows FILE|- --out PREFIX [--chunks N] [--stride S] [--round-logits bf16 [--softcap C]]"
+         {b} llama-rows --llama-base FILE --rows FILE|- --out PREFIX [--chunks N] [--stride S] [--round-logits bf16|none [--softcap C]] [--label STR]"
     )
 }
 

@@ -1,17 +1,22 @@
 # Known Limitations & Honest Engineering Disclosure
 
-The workspace builds cleanly, passes all unit, numerical, HTTP API, CLI, launcher, and hardware CUDA tests on synthetic v3 artifacts, and has zero placeholder implementations. The following genuine scope boundaries remain:
+The workspace builds cleanly (`dev` and `release`), passes unit, numerical, HTTP API, CLI, launcher, certification, live-network, and hardware CUDA tests, and has zero placeholder implementations. The following genuine scope boundaries remain:
 
-1. **Multi-GB Production Checkpoint Validation**:
-   - All model forward, serving, launcher, perplexity, and certification end-to-end tests were verified against compact synthetic `.infernix` v3 artifacts (`Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM`, `Qwen4MoeForCausalLM`, `Inkling2ForCausalLM`) matching exact schema and layer structure. Full end-to-end validation with multi-billion-parameter HuggingFace checkpoints (such as Qwen3.5-9B / Qwen4-35B) has not been executed locally because no real weights are present in this environment.
-2. **Speculative Neural Drafters**:
-   - N-gram speculative proposal, verification, and GPU KV/GDN state rollback are implemented and tested end-to-end. Neural drafter backend options (`mtp`, `dflash`, `dflash2`, `dspark`, `dspine`) and `DraftCalibration` controllers are wired, while loading and executing dedicated neural drafter weight sub-graphs awaits neural drafter checkpoints.
-3. **Batched Prefill GEMM Peak Occupancy**:
-   - All NVRTC `.cu` kernels run natively on GPU (`sm_120a`), with `M=32` BF16 `linear` currently executing at `1.54 TFLOP/s` (`linear_row.cu`/`linear_block.cu`) rather than Blackwell WGMMA/tcgen05 Tensor Core peak throughput.
-4. **Protocol & Format Edges**:
-   - `infernix-serving` implements core OpenAI Chat Completions, OpenAI Responses (including store/CRUD/cancel/compact/WS-426), Anthropic Messages (`/v1/messages`, `count_tokens`), `/v1/decide`, and `/v1/score`. Multi-round automated server-side tool execution loops, Anthropic citation blocks, and `llama-perplexity` `_logits_` binary file interop in `infernix-certify` remain deferred.
-5. **External Auxiliary Workflows**:
-   - Launcher's ablation runner invokes external Python (`ablate.py`) as a subprocess, mirroring the original architecture rather than reimplementing PyTorch gradient/SVD fitting in Rust.
-   - Live Hugging Face Hub downloads and GitHub Releases version queries in `infernix-launcher-core` depend on external network reachability (`reqwest` + `rustls`), verified at compile/unit boundaries while offline/sandboxed.
-6. **C++ Baseline Benchmark Gap**:
-   - Direct timing comparison against the original C++ binary requires CUDA 13.4+ (local toolkit is CUDA 12.9).
+1. **Real Checkpoint Coverage & `convert-safetensors` HF Schema Gap**:
+   - Real 0.8B BF16 inference end-to-end on NVIDIA GeForce RTX 5060 Ti was verified using `SoftMaxRD/Qwen3.5-0.8B-Kurdish-Sorani` (`1.71 GB` Safetensors converted to `1.89 GiB` v3 `.infernix` with 253 objects / 363 bindings via `<REF>/tools/convert`): `infernix-tools inspect`/`validate`, `infernix-serve --plan`, `infernix` CLI (`61.8 tok/s`, coherent tokens), `infernix-perplexity` (`perplexity=142.318913`), `infernix-certify` (`mean_kl=0.00000000`, 127 positions), and `infernix-launcher` child spawn/proxy/chat/unload all succeeded.
+   - `infernix-tools convert-safetensors` implements two-pass streaming Safetensors quantization (`bf16|fp32|fp8|q8|q4|nvfp4`), but assumes Infernix-normalized `config.json` and tensor keys; it does not yet perform Hugging Face raw `config.json` (`Qwen3_5ForConditionalGeneration`, nested `text_config`, extra keys such as `attention_bias`), HF-to-v3 tensor-name remapping (`model.language_model.*` -> `text/*`, fused `in_proj_qkv` splits, `conv1d` transposes, `a_log`/`dt_bias` F32 promotion), or full resource bundling (`tokenizer_config.json`, `chat_template.jinja`, `generation_config.json`).
+   - Multi-billion-parameter HF checkpoints (`18.99–324.12 GB` prebuilt repos), companion neural drafters, MoE host/SSD-offloaded checkpoints, `Qwen4` checkpoints, and `Inkling2` checkpoints remain unverified against real multi-GB weight downloads locally.
+2. **Speculative Neural Drafter Architecture Boundaries**:
+   - `Mtp` (Qwen3.5), `DFlash2`, `DSpark`, and `DSpine` GPU drafters, target hidden-tap extraction, and end-to-end GDN/KV/drafter snapshot rollback are implemented, wired into `Engine`, and verified against FP64 oracles on synthetic fixtures (`drafter_gpu` 5/5 passing). (Separately, release `--spec auto` lossless N-gram suffix decoding on synthetic Qwen3.5 measured `381.6` vs `234.4 tok/s`.)
+   - Vanilla `SpeculativeBackend::DFlash` and `Qwen4` `Mtp` (`meta.is_qwen4`) explicitly return `ModelError::UnsupportedArchitecture`.
+3. **Quantized & Decode GEMM Tensor Core Coverage**:
+   - Contiguous BF16 `linear` (`M >= 8`, `cc_major >= 8`) dispatches to `linear_tiled.cu` using inline PTX `mma.sync.aligned.m16n8k16` Tensor Core instructions (release RTX 5060 Ti `4096x4096` sweep: `20.98 TFLOP/s` / `13.59x` speedup at `M=32`, `25.13 TFLOP/s` at `M=128`).
+   - Quantized `linear` formats (`RowSplit`, `Fp8Row`, `Fp8G32E8M0`, `Nvfp4`, `Rg16`), `M < 8` BF16 decode, and fused linear+epilogue paths still execute scalar/warp CUDA kernels rather than WGMMA/tcgen05 Tensor Core kernels.
+4. **Serving & Protocol Scope**:
+   - `infernix-serving` implements OpenAI Chat Completions, OpenAI Responses (store/CRUD/cancel/compact/WS-426), Anthropic Messages (`/v1/messages`, `count_tokens`), tool-call parsing & SSE deltas, `ToolLoopGuard`, deferred tool search (bounded NFA regex + Okapi BM25), Anthropic document citations, `/v1/decide`, and `/v1/score`.
+   - Tool calls are returned to the client for external execution rather than running a server-side multi-turn external tool loop; live HTTP(S) remote media fetch and FFmpeg video decoding remain deferred.
+5. **External Auxiliary Workflows & Windows Portability Blockers**:
+   - Launcher's ablation runner invokes external Python (`ablate.py`) as a subprocess, matching the original architecture.
+   - `packaging/linux/install.sh` was verified end-to-end on Linux; `packaging/windows/package_release.ps1` has `$LASTEXITCODE` checks and Windows driver/NVRTC DLL selectors (`nvcuda.dll`, `nvrtc64_*.dll`), but **Windows compilation is blocked** by unconditional POSIX `libc::open`/`O_DIRECT`/`pread`/`pwrite` in `crates/infernix-core/src/direct_io.rs`, plus Linux `/proc/*` reads, Unix-only process/PID handling, binary `.exe` suffix lookups, and `libpdfium.so` naming.
+6. **C++ Baseline & External `llama-perplexity` Cross-Binary Gap**:
+   - Side-by-side timing and KLD runs against the C++ binary did not execute locally because `<REF>` CMake configure aborted on CUDA `12.9.86 < 13.4` (with GCC `16.2.1`); `infernix-certify` `llama.cpp` `_logits_` KLD interop is verified against FP64 oracles (`llama_kld_test` 5/5).

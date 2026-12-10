@@ -466,7 +466,8 @@ pub fn cli_usage_text(argv0: &str) -> String {
          --prefill-chunk N, --device N, --spec NAME|auto, --draft-tokens N|auto,\n\
          --ngram-draft-tokens N, --lora DIR, --ablate FILE, --dynamic-ablation on|off,\n\
          --grammar FILE, --json-schema FILE, --regex PAT, --choice STR, --json-object,\n\
-         --temperature F, --top-k N, --top-p F, --min-p F, --seed N, --greedy,\n\
+         --temperature F, --top-k N, --top-p F, --min-p F, --presence-penalty F,\n\
+         --frequency-penalty F, --seed N, --greedy,\n\
          --stop-token-id N, --stop-string S, --fast-path NAME, --no-fast-path NAME,\n\
          --reproducible, --raw-output, --print-token-ids, --log-colours on|off, --help"
     )

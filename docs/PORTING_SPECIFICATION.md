@@ -1,5 +1,7 @@
 # Infernix Native Rust Porting Specification
 
+> **[ARCHIVAL PHASE ZERO SPECIFICATION]**: Written during repository forensics prior to implementation (the final Rust workspace implements 6 executables, adding `infernix-tools`). See [ARCHITECTURE.md](ARCHITECTURE.md), [CLI.md](CLI.md), and [FEATURE_PARITY_MATRIX.md](FEATURE_PARITY_MATRIX.md) for current implemented state.
+
 **Reference repository:** `https://github.com/Wallawalla47/Infernix`
 **Reference commit:** `262596f6ea86d4e6615c42d1262d658280340991`
 **Target workspace:** `/home/davidjackson/dreadnought`

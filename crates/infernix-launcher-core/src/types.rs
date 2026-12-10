@@ -275,6 +275,10 @@ pub struct DownloadRequest {
     pub revision: String,
     pub files: Vec<String>,
     pub dest_dir: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub sha256: std::collections::BTreeMap<String, String>,
 }
 
 fn default_main() -> String {

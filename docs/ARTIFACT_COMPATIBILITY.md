@@ -17,7 +17,7 @@ Implemented in `crates/infernix-artifact`:
 
 ## Auxiliary Resources
 
-- **Safetensors Checkpoints**: Full 15-dtype Safetensors header parser, bounds/overlap validation, and `infernix-tools convert-safetensors` converter to v3 `.infernix`.
+- **Safetensors Checkpoints**: Full 15-dtype Safetensors header parser, bounds/overlap validation, and `infernix-tools convert-safetensors` two-pass streaming converter (`bf16|fp32|fp8|q8|q4|nvfp4`) assuming Infernix-normalized `config.json` metadata and tensor keys (raw HF `config.json` / `model.language_model.*` remapping is not yet implemented).
 - **PEFT LoRA Directories**: `adapter_config.json` + `adapter_model.safetensors` reader.
 - **Ablation Sidecars**: `ablate-direction-v3` Safetensors direction bank reader.
 - **Launcher Persistent Files**: `infernix-launcher.json`, `usage.json`, `events.jsonl`, `chats/*.json`, and prefix cache persistence snapshots (`prefix_persist.rs`).

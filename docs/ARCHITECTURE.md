@@ -7,7 +7,7 @@ Infernix is structured as a strictly acyclic 7-tier Cargo workspace (`CRATE_TIER
 | 0 | `infernix-core` | CUDA driver (`libcuda.so`), NVRTC (`libnvrtc.so`), device memory, streams/events, KV formats, weight geometry, host RAM/VRAM |
 | 1 | `infernix-artifact`, `infernix-ops`, `infernix-text`, `infernix-media` | Binary formats, GPU kernels, tokenizers/Jinja/grammars, vision preprocessing |
 | 2 | `infernix-models` | Config parsing, weight loading, KV/GDN/loop state buffers, forward passes |
-| 3 | `infernix-runtime` | Asynchronous worker thread, 1–8 execution lanes, prefix cache, expert offload, N-gram speculative decode, causal scoring |
+| 3 | `infernix-runtime` | Asynchronous worker thread, 1–8 execution lanes, prefix cache, expert offload, N-gram and neural drafter speculative decode, causal scoring |
 | 4 | `infernix-product` | Shared TOML config parsing, CLI/Serve option schemas, console formatters |
 | 5 | `infernix-serving`, `infernix-launcher-core` | HTTP inference API (`infernix-serving`) and separate process supervisor (`infernix-launcher-core`) |
 | 6 | `apps/infernix`, `infernix-serve`, `infernix-launcher`, `infernix-perplexity`, `infernix-certify`, `infernix-tools` | Native CLI & GUI executables |

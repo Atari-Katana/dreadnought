@@ -1,6 +1,8 @@
 # Infernix Native Rust Architecture
 
-This document defines the modular Rust workspace layout in `/home/davidjackson/dreadnought` grounded directly in Infernix's subsystem ownership boundaries (`docs/maintainer/engine-architecture.md`).
+> **[ARCHIVAL PRE-IMPLEMENTATION DESIGN NOTE]**: This document was written during Phase Zero forensics before implementation. For the implemented 16-member Cargo workspace layout and NVRTC runtime `.cu` compilation pipeline (no `build.rs` C++ build step), see [ARCHITECTURE.md](ARCHITECTURE.md) and [BUILD.md](BUILD.md).
+
+This document defines the initial Rust workspace design grounded in Infernix's subsystem ownership boundaries (`docs/maintainer/engine-architecture.md`).
 
 ---
 
