@@ -4,7 +4,9 @@
 mod bench_cmd;
 mod convert_cmd;
 mod hf_config;
+mod hf_mixers;
 mod hf_moe;
+mod hf_packing;
 mod hf_resources;
 mod hf_tensors;
 mod hf_vision;

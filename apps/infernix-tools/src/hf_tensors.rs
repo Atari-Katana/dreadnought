@@ -10,7 +10,11 @@ use infernix_core::weight::{QType, QuantLayout};
 use serde_json::{Map, Value, json};
 
 use crate::hf_config::{LayerMixer, NormalizedQwen35};
+use crate::hf_mixers::{plan_attn, plan_gdn};
 use crate::hf_moe::plan_moe;
+use crate::hf_packing::{
+    FusedMember, FusedParentOp, RowSource, build_qwen3_5_uses, can_fuse_group, emit_fused_group,
+};
 use crate::hf_vision::plan_vision;
 use crate::quantize::{TargetDType, plan_tensor_spec};
 
@@ -69,17 +73,18 @@ pub enum TensorOp {
         qtype: QType,
         layout: QuantLayout,
     },
-    SplitQ(String, String, String, usize, usize, usize, [QType; 2]),
-    SplitRows(String, usize, Vec<(String, usize, usize, QType)>),
     Conv1d(String, String, usize, usize),
-    FusedExp(String, String, usize, usize, usize, bool, QType),
 }
 
 pub struct PlannedModelTensors {
     pub specs: Vec<ObjectWriteSpec>,
     pub bindings: Map<String, Value>,
+    pub uses: Vec<Value>,
     pub ops_by_shard: Vec<Vec<TensorOp>>,
+    pub fused_ops: Vec<FusedParentOp>,
 }
+
+pub(crate) type GroupMemberPlan = (String, u64, QType, QuantLayout, RowSource);
 
 pub(crate) struct Planner<'a> {
     pub inv: &'a TensorInventory,
@@ -87,6 +92,7 @@ pub(crate) struct Planner<'a> {
     specs: Vec<ObjectWriteSpec>,
     bindings: Map<String, Value>,
     pub(crate) ops: Vec<Vec<TensorOp>>,
+    pub(crate) fused_ops: Vec<FusedParentOp>,
 }
 
 impl<'a> Planner<'a> {
@@ -102,6 +108,7 @@ impl<'a> Planner<'a> {
             specs: Vec::new(),
             bindings: Map::new(),
             ops: vec![Vec::new(); inv.st_paths.len()],
+            fused_ops: Vec::new(),
         }
     }
 
@@ -200,6 +207,108 @@ impl<'a> Planner<'a> {
         self.bindings.insert(dst.into(), json!({ "object": dst }));
     }
 
+    pub(crate) fn plan_full_member(
+        &self,
+        src: &str,
+        dst: &str,
+        rows: u64,
+        cols: u64,
+    ) -> Result<GroupMemberPlan, String> {
+        let (idx, t) = self.req(src, &[rows, cols])?;
+        let (qtype, layout) = self.plan_2d(dst, &[rows, cols], t.dtype)?;
+        Ok((
+            dst.into(),
+            rows,
+            qtype,
+            layout,
+            RowSource::Full {
+                shard: idx,
+                src: src.into(),
+            },
+        ))
+    }
+
+    pub(crate) fn emit_group_or_separate(
+        &mut self,
+        parent_id: &str,
+        cols: u64,
+        allow_quantized: bool,
+        items: Vec<GroupMemberPlan>,
+    ) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let (qt0, ly0) = (items[0].2, items[0].3);
+        let all_match = items.iter().all(|it| it.2 == qt0 && it.3 == ly0);
+        let total_rows = items.iter().try_fold(0u64, |a, it| a.checked_add(it.1));
+        if all_match
+            && let Some(tr) = total_rows
+            && can_fuse_group(qt0, ly0, tr, cols, allow_quantized)
+        {
+            let members = items
+                .into_iter()
+                .map(|(param, rows, _, _, source)| FusedMember {
+                    param,
+                    rows,
+                    source,
+                })
+                .collect();
+            return emit_fused_group(
+                &mut self.specs,
+                &mut self.bindings,
+                &mut self.fused_ops,
+                parent_id,
+                cols,
+                qt0,
+                ly0,
+                members,
+            );
+        }
+        for (param, rows, qtype, layout, source) in items {
+            let member = FusedMember {
+                param: param.clone(),
+                rows,
+                source,
+            };
+            emit_fused_group(
+                &mut self.specs,
+                &mut self.bindings,
+                &mut self.fused_ops,
+                &param,
+                cols,
+                qtype,
+                layout,
+                vec![member],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit_4_2_1(
+        &mut self,
+        p4_id: &str,
+        p2a_id: &str,
+        p2b_id: &str,
+        cols: u64,
+        allow_quantized: bool,
+        items: [GroupMemberPlan; 4],
+    ) -> Result<(), String> {
+        let [a, b, c, d] = items;
+        let all_match = [(b.2, b.3), (c.2, c.3), (d.2, d.3)]
+            .into_iter()
+            .all(|pair| pair == (a.2, a.3));
+        if all_match
+            && let Some(sum4) = [b.1, c.1, d.1]
+                .into_iter()
+                .try_fold(a.1, |acc, r| acc.checked_add(r))
+            && can_fuse_group(a.2, a.3, sum4, cols, allow_quantized)
+        {
+            return self.emit_group_or_separate(p4_id, cols, allow_quantized, vec![a, b, c, d]);
+        }
+        self.emit_group_or_separate(p2a_id, cols, allow_quantized, vec![a, b])?;
+        self.emit_group_or_separate(p2b_id, cols, allow_quantized, vec![c, d])
+    }
+
     pub(crate) fn scope<'b>(&'b mut self, sp: &'b str, lp: &'b str) -> Scope<'a, 'b> {
         Scope { p: self, sp, lp }
     }
@@ -235,18 +344,21 @@ impl<'a, 'b> Scope<'a, 'b> {
         ir: u64,
         h: u64,
     ) -> Result<(), String> {
-        self.mat(
-            &format!("{sp_sub}gate_proj.weight"),
-            &format!("{lp_sub}gate"),
+        let gate = self.p.plan_full_member(
+            &format!("{}{sp_sub}gate_proj.weight", self.sp),
+            &format!("{}{lp_sub}gate", self.lp),
             ir,
             h,
         )?;
-        self.mat(
-            &format!("{sp_sub}up_proj.weight"),
-            &format!("{lp_sub}up"),
+        let up = self.p.plan_full_member(
+            &format!("{}{sp_sub}up_proj.weight", self.sp),
+            &format!("{}{lp_sub}up", self.lp),
             ir,
             h,
         )?;
+        let parent_id = format!("{}{lp_sub}gate+up", self.lp);
+        self.p
+            .emit_group_or_separate(&parent_id, h, true, vec![gate, up])?;
         self.mat(
             &format!("{sp_sub}down_proj.weight"),
             &format!("{lp_sub}down"),
@@ -290,10 +402,13 @@ pub fn plan_qwen3_5_tensors(
                 json!({ "object": "text/token_embedding" }),
             );
         }
+        let uses = build_qwen3_5_uses(cfg, &p.bindings);
         return Ok(PlannedModelTensors {
             specs: p.specs,
             bindings: p.bindings,
+            uses,
             ops_by_shard: p.ops,
+            fused_ops: p.fused_ops,
         });
     }
 
@@ -349,95 +464,12 @@ pub fn plan_qwen3_5_tensors(
     if cfg.vision_json.is_some() {
         plan_vision(&mut p, cfg, h)?;
     }
+    let uses = build_qwen3_5_uses(cfg, &p.bindings);
     Ok(PlannedModelTensors {
         specs: p.specs,
         bindings: p.bindings,
+        uses,
         ops_by_shard: p.ops,
+        fused_ops: p.fused_ops,
     })
-}
-
-fn plan_attn(
-    p: &mut Planner<'_>,
-    cfg: &NormalizedQwen35,
-    lp: &str,
-    sp: &str,
-    h: u64,
-) -> Result<(), String> {
-    let (nh, nkv, hd) = (
-        u64::from(cfg.dim("num_attention_heads")),
-        u64::from(cfg.dim("num_key_value_heads")),
-        u64::from(cfg.dim("head_dim")),
-    );
-    let (q, k) = (nh * hd, nkv * hd);
-    let q_src = format!("{sp}self_attn.q_proj.weight");
-    let (idx, t) = p.req(&q_src, &[2 * q, h])?;
-    let (q_dst, g_dst) = (
-        format!("{lp}attention/query"),
-        format!("{lp}attention/gate"),
-    );
-    let (q_qt, q_ly) = p.plan_2d(&q_dst, &[q, h], t.dtype)?;
-    let (g_qt, g_ly) = p.plan_2d(&g_dst, &[q, h], t.dtype)?;
-    p.push(&q_dst, vec![q, h], q_qt, q_ly);
-    p.push(&g_dst, vec![q, h], g_qt, g_ly);
-    p.ops[idx].push(TensorOp::SplitQ(
-        q_src,
-        q_dst,
-        g_dst,
-        nh as usize,
-        hd as usize,
-        h as usize,
-        [q_qt, g_qt],
-    ));
-    let mut sc = p.scope(sp, lp);
-    sc.mat("self_attn.k_proj.weight", "attention/key", k, h)?;
-    sc.mat("self_attn.v_proj.weight", "attention/value", k, h)?;
-    sc.bf1("self_attn.q_norm.weight", "attention/query_norm", hd)?;
-    sc.bf1("self_attn.k_norm.weight", "attention/key_norm", hd)?;
-    sc.mat("self_attn.o_proj.weight", "attention/output", h, q)
-}
-
-fn plan_gdn(
-    p: &mut Planner<'_>,
-    cfg: &NormalizedQwen35,
-    lp: &str,
-    sp: &str,
-    h: u64,
-) -> Result<(), String> {
-    let (kh, kd) = (
-        u64::from(cfg.dim("linear_num_key_heads")),
-        u64::from(cfg.dim("linear_key_head_dim")),
-    );
-    let (vh, vd, ck) = (
-        u64::from(cfg.dim("linear_num_value_heads")),
-        u64::from(cfg.dim("linear_value_head_dim")),
-        u64::from(cfg.dim("linear_conv_kernel_dim")),
-    );
-    let (kw, vw) = (kh * kd, vh * vd);
-    let cc = 2 * kw + vw;
-    let csrc = format!("{sp}linear_attn.conv1d.weight");
-    let (ci, _) = p.req(&csrc, &[cc, 1, ck])?;
-    let cdst = format!("{lp}gdn/convolution");
-    p.push(&cdst, vec![ck, cc], QType::Bf16, QuantLayout::Contiguous);
-    p.ops[ci].push(TensorOp::Conv1d(csrc, cdst, ck as usize, cc as usize));
-    let qsrc = format!("{sp}linear_attn.in_proj_qkv.weight");
-    let (qi, q_dt) = {
-        let (i, t) = p.req(&qsrc, &[cc, h])?;
-        (i, t.dtype)
-    };
-    let mut slices = Vec::with_capacity(3);
-    for (r, s, c) in [("query", 0, kw), ("key", kw, kw), ("value", 2 * kw, vw)] {
-        let dst = format!("{lp}gdn/{r}");
-        let (q, l) = p.plan_2d(&dst, &[c, h], q_dt)?;
-        p.push(&dst, vec![c, h], q, l);
-        slices.push((dst, s as usize, c as usize, q));
-    }
-    p.ops[qi].push(TensorOp::SplitRows(qsrc, h as usize, slices));
-    let mut sc = p.scope(sp, lp);
-    sc.f32_1("linear_attn.A_log", "gdn/a_log", vh)?;
-    sc.f32_1("linear_attn.dt_bias", "gdn/dt_bias", vh)?;
-    sc.mat("linear_attn.in_proj_z.weight", "gdn/z", vw, h)?;
-    sc.mat("linear_attn.in_proj_a.weight", "gdn/a_projection", vh, h)?;
-    sc.mat("linear_attn.in_proj_b.weight", "gdn/b_projection", vh, h)?;
-    sc.bf1("linear_attn.norm.weight", "gdn/norm", vd)?;
-    sc.mat("linear_attn.out_proj.weight", "gdn/output", h, vw)
 }

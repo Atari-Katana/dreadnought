@@ -54,12 +54,13 @@ fn is_embedding(name: &str) -> bool {
 }
 
 pub(crate) fn encode_f32_as_bf16_checked(name: &str, vals: &[f32]) -> Result<Vec<u8>, String> {
-    if !vals.iter().all(|v| v.is_finite()) {
-        return Err(format!("tensor '{name}' contains non-finite weight"));
-    }
-    let mut out = Vec::with_capacity(vals.len() * 2);
+    let mut out = Vec::with_capacity(vals.len().saturating_mul(2));
     for &v in vals {
-        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+        let bits = f32_to_bf16_bits(v);
+        if !v.is_finite() || !bf16_bits_to_f32(bits).is_finite() {
+            return Err(format!("tensor '{name}' contains non-finite BF16 weight"));
+        }
+        out.extend_from_slice(&bits.to_le_bytes());
     }
     Ok(out)
 }

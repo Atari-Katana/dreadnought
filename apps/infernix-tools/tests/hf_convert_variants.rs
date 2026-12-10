@@ -226,7 +226,8 @@ fn write_preproc(dir: &Path, ps: usize, pt: usize, sm: usize) {
 }
 
 fn qtype_of(r: &ArtifactReader, id: &str) -> QType {
-    r.describe_tensor(r.find(id).unwrap()).unwrap().format
+    let part = &r.directory().bindings[id].parts[0];
+    r.describe_tensor(part.object).unwrap().format
 }
 
 fn gpu_smoke(out: &Path) {
@@ -372,6 +373,7 @@ fn hf_moe_fused_and_per_expert_e2e() {
     let c = run_convert(bin, &hf, &out, &["--dtype", "q8"]);
     assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
     let r = ArtifactReader::open(&out).unwrap();
+    let d = r.directory();
     assert_eq!(
         qtype_of(&r, "text/layers/0/moe/experts/3/gate"),
         QType::Q8G32Fp16
@@ -379,6 +381,29 @@ fn hf_moe_fused_and_per_expert_e2e() {
     assert_eq!(
         qtype_of(&r, "text/layers/1/moe/experts/2/down"),
         QType::Q8G32Fp16
+    );
+    assert_eq!(
+        d.objects[d.bindings["text/layers/0/moe/experts/0/gate"].parts[0]
+            .object
+            .0]
+            .id(),
+        "text/layers/0/moe/experts/0/gate+up"
+    );
+    assert_eq!(
+        d.objects[d.bindings["text/layers/0/moe/shared/gate"].parts[0]
+            .object
+            .0]
+            .id(),
+        "text/layers/0/moe/shared/gate+up"
+    );
+    assert!(
+        d.uses.contains_key(&(
+            "text/layers/0/moe/router".into(),
+            "text/layers/0/ffn_input".into()
+        )) && d.uses.contains_key(&(
+            "text/layers/0/moe/experts/0/gate".into(),
+            "text/layers/0/ffn_input".into()
+        ))
     );
     gpu_smoke(&out);
     let _ = fs::remove_dir_all(&tmp);

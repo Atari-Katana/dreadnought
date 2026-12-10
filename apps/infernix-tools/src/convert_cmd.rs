@@ -5,18 +5,18 @@ use std::path::Path;
 
 use infernix_artifact::safetensors::SafetensorsFile;
 use infernix_artifact::writer::{ArtifactWriteOptions, ArtifactWriter, ObjectWriteSpec};
-use infernix_core::weight::QType;
 use infernix_product::logging::format_pretty_bytes;
 use infernix_runtime::engine::Engine;
 use infernix_runtime::types::{EngineOptions, KvCapacityPolicy};
 use serde_json::{Map, Value, json};
 
 use crate::hf_config::{DetectedConfig, NormalizedQwen35, detect_and_normalize_config};
+use crate::hf_packing::stream_fused_parents;
 use crate::hf_resources::bundle_hf_resources;
 use crate::hf_tensors::{TensorInventory, TensorOp, plan_qwen3_5_tensors};
 use crate::quantize::{
     TargetDType, convert_tensor, convert_tensor_planned, encode_f32_as_bf16_checked,
-    plan_tensor_spec, quantize_f32_2d,
+    plan_tensor_spec,
 };
 
 pub fn cmd_convert_safetensors(
@@ -183,6 +183,7 @@ fn convert_qwen3_5(
     let mut opts = ArtifactWriteOptions {
         components,
         bindings: planned.bindings,
+        uses: planned.uses,
         metadata,
         provenance,
         ..ArtifactWriteOptions::default()
@@ -194,6 +195,7 @@ fn convert_qwen3_5(
     let mut writer = ArtifactWriter::create(output, &planned.specs, opts)
         .map_err(|e| format!("ArtifactWriter::create failed: {e}"))?;
     stream_tensor_ops(inv, &planned.ops_by_shard, &mut writer)?;
+    stream_fused_parents(inv, &planned.fused_ops, &mut writer)?;
     for (oid, bytes) in &res.objects {
         writer
             .write_object(oid, bytes)
@@ -210,18 +212,6 @@ fn convert_qwen3_5(
         output.display()
     );
     Ok(())
-}
-
-fn emit_quant(
-    w: &mut ArtifactWriter,
-    id: &str,
-    v: &[f32],
-    r: u64,
-    c: u64,
-    qt: QType,
-) -> Result<(), String> {
-    let bytes = quantize_f32_2d(id, v, r, c, qt)?;
-    w.write_object(id, &bytes).map_err(|e| e.to_string())
 }
 
 fn stream_tensor_ops(
@@ -258,63 +248,6 @@ fn stream_tensor_ops(
                     }
                     let raw = encode_f32_as_bf16_checked(dst, &reordered)?;
                     w.write_object(dst, &raw).map_err(|e| e.to_string())?;
-                }
-                TensorOp::SplitQ(src, q, g, heads, hd, h, qt) => {
-                    let vals = sf.read_f32(src).map_err(|e| e.to_string())?;
-                    let stride = hd * h;
-                    let (mut qv, mut gv) = (
-                        Vec::with_capacity(heads * stride),
-                        Vec::with_capacity(heads * stride),
-                    );
-                    for hi in 0..*heads {
-                        let b = hi * 2 * stride;
-                        qv.extend_from_slice(&vals[b..b + stride]);
-                        gv.extend_from_slice(&vals[b + stride..b + 2 * stride]);
-                    }
-                    emit_quant(w, q, &qv, (heads * hd) as u64, *h as u64, qt[0])?;
-                    emit_quant(w, g, &gv, (heads * hd) as u64, *h as u64, qt[1])?;
-                }
-                TensorOp::SplitRows(src, cols, slices) => {
-                    let c = *cols as u64;
-                    for (dst, s, rows, qt) in slices {
-                        let b = (*s as u64) * c;
-                        let e = b + (*rows as u64) * c;
-                        let sub = sf
-                            .read_f32_range(src, b, e)
-                            .map_err(|err| err.to_string())?;
-                        emit_quant(w, dst, &sub, *rows as u64, c, *qt)?;
-                    }
-                }
-                TensorOp::FusedExp(src, lp, ne, r, c, down, qt) => {
-                    let (ru, cu) = (*r as u64, *c as u64);
-                    let span = ru * cu;
-                    for e in 0..*ne {
-                        let eu = e as u64;
-                        if *down {
-                            let d = format!("{lp}moe/experts/{e}/down");
-                            let sub = sf
-                                .read_f32_range(src, eu * span, (eu + 1) * span)
-                                .map_err(|err| err.to_string())?;
-                            emit_quant(w, &d, &sub, ru, cu, *qt)?;
-                        } else {
-                            let b = eu * 2 * span;
-                            let g_sub = sf
-                                .read_f32_range(src, b, b + span)
-                                .map_err(|err| err.to_string())?;
-                            emit_quant(
-                                w,
-                                &format!("{lp}moe/experts/{e}/gate"),
-                                &g_sub,
-                                ru,
-                                cu,
-                                *qt,
-                            )?;
-                            let u_sub = sf
-                                .read_f32_range(src, b + span, b + 2 * span)
-                                .map_err(|err| err.to_string())?;
-                            emit_quant(w, &format!("{lp}moe/experts/{e}/up"), &u_sub, ru, cu, *qt)?;
-                        }
-                    }
                 }
             }
         }

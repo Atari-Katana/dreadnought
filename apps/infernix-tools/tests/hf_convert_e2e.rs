@@ -231,9 +231,12 @@ fn write_safetensors(path: &Path, ts: &[(String, &'static str, Vec<u64>, Vec<u8>
 }
 
 fn read_bf16_tensor(reader: &ArtifactReader, id: &str) -> Vec<f32> {
-    let h = reader.find(id).unwrap();
-    let raw = reader.read_object(h).unwrap();
-    raw.chunks_exact(2)
+    let dir = reader.directory();
+    let part = &dir.bindings[id].parts[0];
+    let raw = reader.read_object(part.object).unwrap();
+    let (b, e) = (part.begin as usize * 2, part.end as usize * 2);
+    raw[b..e]
+        .chunks_exact(2)
         .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32())
         .collect()
 }

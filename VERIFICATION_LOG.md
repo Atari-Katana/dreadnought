@@ -2,9 +2,11 @@
 
 Chronological log of verified builds, hardware tests, real checkpoint runs, and cross-compilation checks on **BEATRICE** (`NVIDIA GeForce RTX 5060 Ti`, `sm_120a` / `12.0`, `16311 MiB` VRAM, NVIDIA Driver `620.73.04`, Fedora 44 x86_64, Rust `1.94.1`).
 
-## 1. Integrated Build, Cross-Compile & Static/Test Gate (Wave 4)
+## 1. Integrated Build, Cross-Compile & Static/Test Gate (Wave 5)
 - **Commands Executed:**
   ```bash
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets -- -D warnings
   cargo build --bins
   cargo build --release --workspace --bins
   cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
@@ -13,8 +15,10 @@ Chronological log of verified builds, hardware tests, real checkpoint runs, and 
 - **Observed Results:**
   - All 6 workspace executables built cleanly in `dev` and `release` profiles (`exit 0`).
   - All 16 workspace crates and apps checked cleanly for `x86_64-pc-windows-gnu` (`exit 0`, 0 errors).
-  - `python3 scripts/audit_repo.py --full` exited `0`: **`274` tracked files**, **`69,738` total lines**, max file length **`490` lines** (`<= 500`), `0` forbidden catch-all filenames, `0` `todo!()`/`unimplemented!()`, `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean.
-  - **37 integration suites (+ unit tests):** **100 passed, 0 failed, 0 ignored**.
+  - `python3 scripts/audit_repo.py --full` exited `0`: **`277` tracked files**, **`70,931` total lines**, max file length **`499` lines** (`<= 500`), `0` forbidden catch-all filenames, `0` `todo!()`/`unimplemented!()`, `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean.
+  - **38 integration suites (+ unit & doc tests):** **101 passed, 0 failed, 0 ignored** (including `hf_packing_and_uses` verifying v3 `uses`, fused-parent `parts`/`range` packing, `ArtifactWeightStore::bind` contiguous BF16 + `QuantizedRowSlice` pointer/offset layout, and RTX 5060 Ti fused `linear_swiglu` vs. unfused GPU equivalence within `< 2e-2` across `bf16`/`fp8`/`q8`/`q4`/`nvfp4`).
+  - `<REF>/tools/artifact/inspect.py --json --bindings` validated a Rust-converted v3 artifact cleanly (`version=3 objects=21 bindings=31 uses=19`, `exit 0`).
+  - Independent static audit (`audit-reviewer` subagent `c60830b6`): `0` Critical, `0` High, `0` Medium; `2` Low hardening items (overflow checks + BF16 rounding-to-inf guard + bounded expert lookup) fixed before final gate.
 
 ## 2. Pure Native Rust HF Checkpoint Conversion & RTX 5060 Ti E2E
 - **Checkpoint:** `SoftMaxRD/Qwen3.5-0.8B-Kurdish-Sorani` (`Qwen3_5ForConditionalGeneration`, 24 layers)
