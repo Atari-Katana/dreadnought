@@ -157,7 +157,7 @@ def stage_launch(
     t0 = time.monotonic()
     stg.status = "active"
     model.spark_samples.clear()
-    port = args.port if args.port is not None else (8080 if args.serve else 1234)
+    port = args.port if args.port is not None else (1337 if args.serve else 1234)
     base_url = f"http://{args.host}:{port}"
     if args.serve:
         exe = str(target_dir / "infernix-serve")
@@ -271,7 +271,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     )
     p.add_argument("--serve", metavar="MODEL", help="Launch infernix-serve MODEL instead of infernix-launcher")
     p.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1)")
-    p.add_argument("--port", type=int, help="Bind port (default: 1234 launcher, 8080 serve)")
+    p.add_argument("--port", type=int, help="Bind port (default: 1234 launcher, 1337 serve)")
     p.add_argument("--profile", choices=("release", "dev"), default="release", help="Cargo profile")
     p.add_argument("--rebuild", action="store_true", help="Force WebUI and Cargo rebuild")
     p.add_argument("--no-build", action="store_true", help="Skip WebUI and Cargo builds")

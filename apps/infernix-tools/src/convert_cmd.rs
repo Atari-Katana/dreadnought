@@ -271,7 +271,7 @@ pub fn cmd_gen_config(artifact: &Path, out_path: &Path, device: i32) -> Result<(
          # GPU: {} (total {}), arch: {arch}, fits={}\n\
          model = {:?}\ndevice = {device}\nkv_dtype = \"fp8\"\n\
          kv_capacity = {kv_tokens}\nmax_context = {kv_tokens}\nlogits_dtype = \"fp32\"\n\n\
-         [cli]\nmax_new = 256\n\n[serve]\nhost = \"127.0.0.1\"\nport = 8080\nmax_concurrency = 2\n",
+         [cli]\nmax_new = 256\n\n[serve]\nhost = \"127.0.0.1\"\nport = 1337\nmax_concurrency = 2\n",
         plan.gpu.name,
         format_pretty_bytes(plan.gpu.total_bytes),
         plan.fits,

@@ -22,7 +22,7 @@ kv_dtype = "fp8"
 
 [serve]
 host = "127.0.0.1"
-port = 8080
+port = 1337
 max_concurrency = 2
 prefix_reuse = "on"
 ```

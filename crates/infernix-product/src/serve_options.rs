@@ -63,7 +63,7 @@ impl Default for ServeOptions {
             plan_path: None,
             artifact_path: PathBuf::new(),
             host: "127.0.0.1".into(),
-            port: 8080,
+            port: 1337,
             api_key: String::new(),
             model_id_override: None,
             causal_scoring: false,

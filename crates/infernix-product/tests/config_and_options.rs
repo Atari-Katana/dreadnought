@@ -10,7 +10,7 @@ use infernix_product::logging::{
     colourize, format_pretty_bytes, format_pretty_duration, format_pretty_percent,
     format_pretty_rate,
 };
-use infernix_product::serve_options::parse_serve_options;
+use infernix_product::serve_options::{ServeOptions, parse_serve_options};
 use infernix_runtime::types::{KvCapacityMode, LogitsDtype};
 
 #[test]
@@ -88,6 +88,24 @@ api_key = "secret-key"
     assert!(!desc.contains("secret-key"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn serve_options_default_port_is_1337() {
+    assert_eq!(ServeOptions::default().port, 1337);
+
+    let default_parsed =
+        parse_serve_options(&["infernix-serve".into(), "/models/m.infernix".into()]).unwrap();
+    assert_eq!(default_parsed.port, 1337);
+
+    let override_parsed = parse_serve_options(&[
+        "infernix-serve".into(),
+        "/models/m.infernix".into(),
+        "--port".into(),
+        "9090".into(),
+    ])
+    .unwrap();
+    assert_eq!(override_parsed.port, 9090);
 }
 
 #[test]
