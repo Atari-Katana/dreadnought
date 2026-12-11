@@ -91,12 +91,30 @@ impl ForwardScratch {
         hidden_size: usize,
         vocab_size: usize,
     ) -> ModelResult<()> {
+        self.ensure_forward_with_logits(ctx, stream, t, t, hidden_size, vocab_size)
+    }
+
+    /// Ensures forward-pass buffers fit `t` tokens while sizing `logits_f32` for `logits_rows`.
+    pub fn ensure_forward_with_logits(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        t: usize,
+        logits_rows: usize,
+        hidden_size: usize,
+        vocab_size: usize,
+    ) -> ModelResult<()> {
         let h_bytes = t * hidden_size * 2;
         Self::ensure_bytes_on_stream(&mut self.hidden_bf16, ctx, stream, h_bytes)?;
         Self::ensure_bytes_on_stream(&mut self.normed_bf16, ctx, stream, h_bytes)?;
         Self::ensure_bytes_on_stream(&mut self.mix_out_bf16, ctx, stream, h_bytes)?;
         Self::ensure_bytes_on_stream(&mut self.ffn_out_bf16, ctx, stream, h_bytes)?;
-        Self::ensure_bytes_on_stream(&mut self.logits_f32, ctx, stream, t * vocab_size * 4)?;
+        Self::ensure_bytes_on_stream(
+            &mut self.logits_f32,
+            ctx,
+            stream,
+            logits_rows * vocab_size * 4,
+        )?;
         Ok(())
     }
 

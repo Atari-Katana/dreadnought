@@ -51,6 +51,9 @@ pub async fn handle_public_proxy(
     State(app): State<Arc<LauncherApp>>,
     req: Request,
 ) -> Result<Response, LauncherError> {
+    if req.method() == Method::OPTIONS {
+        return Ok(handle_public_options().await);
+    }
     let headers = req.headers().clone();
     let method = req.method().clone();
     let uri = req.uri().clone();

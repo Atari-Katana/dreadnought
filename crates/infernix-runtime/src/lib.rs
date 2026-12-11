@@ -10,6 +10,7 @@ pub mod fast_paths;
 pub mod kv_capacity;
 pub mod lane_exec;
 pub mod model_program;
+pub mod model_snapshot;
 pub mod prefix_hash;
 pub mod prefix_index;
 pub mod prefix_persist;

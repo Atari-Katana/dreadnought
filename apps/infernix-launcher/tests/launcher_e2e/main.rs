@@ -306,3 +306,72 @@ async fn launcher_supervises_child_serve_and_proxies_end_to_end() {
     srv_task.await.unwrap();
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launcher_autoloads_default_model_on_startup() {
+    if !has_cuda_gpu() {
+        return;
+    }
+    let Some(serve_bin) = find_infernix_serve_bin() else {
+        return;
+    };
+
+    let tmp = unique_tmp("autoload");
+    let data_dir = tmp.join("data");
+    let models_dir = tmp.join("models");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&models_dir).unwrap();
+    let model_path = models_dir.join("Qwen3.6-27B-nvfp4.infernix");
+    write_q35_artifact(&model_path);
+
+    let app = LauncherApp::open(
+        LauncherOptions {
+            data_dir: data_dir.clone(),
+            host: Some("127.0.0.1".into()),
+            port: Some(0),
+            serve_executable: Some(serve_bin),
+            ui_dir: None,
+            ablate_tool: None,
+            open_browser: false,
+            version: "0.1.0-test".into(),
+        },
+        Some(EMBEDDED_INDEX_HTML.to_owned()),
+    )
+    .unwrap();
+    assert!(infernix_launcher_core::default_seed::seed_default_model_from_path(&app, &model_path));
+
+    let srv = BoundLauncherServer::bind(Arc::clone(&app)).await.unwrap();
+    let base = format!("http://{}", srv.local_addr());
+    let (tx, rx) = oneshot::channel::<()>();
+    let srv_task = tokio::spawn(async move {
+        srv.serve_until(async {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let mut ready = false;
+    for _ in 0..80 {
+        let inst: Value = client
+            .get(format!("{base}/launcher/api/instance"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if inst["status"] == "ready" {
+            ready = true;
+            assert_eq!(inst["model_name"], "Qwen3.6-27B-nvfp4");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ready, "startup autoload did not reach ready state");
+
+    let _ = tx.send(());
+    srv_task.await.unwrap();
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import re
 import subprocess
@@ -23,7 +24,7 @@ SOURCE_EXTS = {
     ".sh",
 }
 
-EXCLUDED_DIRS = {".git", "target", "node_modules", "dist"}
+EXCLUDED_DIRS = {".git", "target", "node_modules", "dist", "models"}
 
 FORBIDDEN_FILENAMES = {
     "utils.rs",
@@ -59,11 +60,13 @@ CRATE_TIERS: dict[str, int] = {
 
 def iter_source_files() -> list[pathlib.Path]:
     files: list[pathlib.Path] = []
-    for path in ROOT.rglob("*"):
-        if any(part in EXCLUDED_DIRS for part in path.parts):
-            continue
-        if path.is_file() and path.suffix in SOURCE_EXTS:
-            files.append(path)
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+        base = pathlib.Path(dirpath)
+        for fname in sorted(filenames):
+            p = base / fname
+            if p.suffix in SOURCE_EXTS:
+                files.append(p)
     return sorted(files)
 
 

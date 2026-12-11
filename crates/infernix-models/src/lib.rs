@@ -31,6 +31,7 @@ pub mod qwen4_weights;
 pub mod registry;
 pub mod vision;
 pub mod vision_weights;
+pub mod weight_placement;
 pub mod weights_loader;
 
 pub use error::{ModelError, ModelResult};

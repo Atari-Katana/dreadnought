@@ -416,16 +416,22 @@ pub fn parse_serve_options(raw_args: &[String]) -> ProductResult<ServeOptions> {
     }
 
     if !out.help_requested && out.artifact_path.as_os_str().is_empty() {
-        return Err(ProductError::InvalidArgument(
-            "missing <model.infernix> path".into(),
-        ));
+        if let Some(def_path) = crate::default_model::resolve_default_model_path() {
+            out.artifact_path = def_path;
+        } else {
+            return Err(ProductError::InvalidArgument(format!(
+                "missing <model.infernix> path (default {} not found)",
+                crate::default_model::DEFAULT_MODEL_FILENAME
+            )));
+        }
     }
     Ok(out)
 }
 
 pub fn serve_usage_text(argv0: &str) -> String {
     format!(
-        "usage: {argv0} <model.infernix> [options]\n\
+        "usage: {argv0} [<model.infernix>] [options]\n\
+         default model: {} (or set {})\n\
          options: --config FILE, --plan FILE, --host ADDR, --port N, --api-key KEY,\n\
          --model-id ID, --causal-scoring, --max-concurrency N, --decision-lanes N,\n\
          --max-pending-requests N, --max-request-bytes N, --max-context N|auto,\n\
@@ -433,6 +439,8 @@ pub fn serve_usage_text(argv0: &str) -> String {
          --prefill-chunk N, --device N, --spec NAME|auto, --draft-tokens N|auto,\n\
          --ngram-draft-tokens N, --lora DIR, --ablate FILE, --dynamic-ablation on|off,\n\
          --fast-path NAME, --no-fast-path NAME, --reproducible, --prefix-reuse on|off,\n\
-         --prefix-cache-file FILE, --request-log-jsonl FILE, --help"
+         --prefix-cache-file FILE, --request-log-jsonl FILE, --help",
+        crate::default_model::DEFAULT_MODEL_FILENAME,
+        crate::default_model::DEFAULT_MODEL_ENV,
     )
 }

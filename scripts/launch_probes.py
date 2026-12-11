@@ -156,7 +156,16 @@ def stage_webui(
         panel.draw(model)
         return
 
-    src_mtime = newest_mtime([web / "src", web / "index.html", web / "package.json"])
+    src_mtime = newest_mtime(
+        [
+            web / "src",
+            web / "index.html",
+            web / "package.json",
+            web / "package-lock.json",
+            web / "tsconfig.json",
+            web / "vite.config.ts",
+        ]
+    )
     if not rebuild and asset.is_file() and asset.stat().st_mtime >= src_mtime:
         stg.status, stg.frac, model.active_frac = "cached", 1.0, 1.0
         model.active_title = "WebUI Asset"

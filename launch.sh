@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CUDA_HOME_LOCAL="${HOME}/.local/cuda-13.4"
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+  RESOLVED="$(readlink -f "${SCRIPT_PATH}" 2>/dev/null || printf '%s' "${SCRIPT_PATH}")"
+else
+  RESOLVED="${SCRIPT_PATH}"
+fi
+ROOT="$(cd "$(dirname "${RESOLVED}")" && pwd)"
+CUDA_HOME_LOCAL="${HOME:-}/.local/cuda-13.4"
 
 if [[ -d "${CUDA_HOME_LOCAL}/bin" && ":${PATH}:" != *":${CUDA_HOME_LOCAL}/bin:"* ]]; then
   export PATH="${CUDA_HOME_LOCAL}/bin:${PATH}"

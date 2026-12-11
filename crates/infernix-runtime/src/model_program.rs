@@ -6,36 +6,25 @@ use std::path::Path;
 use infernix_artifact::reader::ArtifactReader;
 use infernix_core::cuda::{CudaContext, CudaStream};
 use infernix_core::kv_format::KvCacheStorage;
-use infernix_models::drafter_block::{
-    DrafterHostSnapshot, KvLayerSnapshot, capture_kv_layers, copy_buf_host, ingest_tap_prefix,
-    restore_kv_layers,
-};
+use infernix_models::drafter_block::{capture_kv_layers, ingest_tap_prefix, restore_kv_layers};
 use infernix_models::drafter_config::{DrafterKind, DrafterTargetMeta};
 use infernix_models::drafter_forward::DraftOutput;
 use infernix_models::drafter_taps::{
     TargetTapOutput, inkling2_forward_with_taps, qwen3_5_forward_with_taps, qwen4_forward_with_taps,
 };
 use infernix_models::drafter_weights::{DrafterModel, DrafterState};
-use infernix_models::gdn_layer::GdnLayerState;
 use infernix_models::inkling2_forward::{Inkling2Model, Inkling2State};
 use infernix_models::load_options::LoadOptions;
 use infernix_models::qwen3_5_forward::{Qwen3_5Model, Qwen3_5State};
 use infernix_models::qwen4_forward::{Qwen4Model, Qwen4State};
-use infernix_models::registry::{Architecture, resolve_architecture};
+use infernix_models::registry::Architecture;
 use infernix_models::weights_loader::{ArtifactWeightStore, DeviceWeight};
 
 use crate::error::{RuntimeError, RuntimeResult};
+pub use crate::model_snapshot::{HostStateSnapshot, inspect_artifact_metadata};
+use crate::model_snapshot::{capture_gdn, restore_gdn};
 use crate::sampling::log_softmax_row;
 use crate::types::{ModelMetadata, ScoreResult};
-
-#[derive(Debug, Clone)]
-pub struct HostStateSnapshot {
-    pub past_len: usize,
-    pub kv_layers: Vec<KvLayerSnapshot>,
-    pub gdn_layers: Vec<(Vec<u8>, Vec<u8>)>,
-    pub token_history: Vec<i32>,
-    pub drafter: Option<DrafterHostSnapshot>,
-}
 
 pub enum TargetState {
     Qwen3_5(Box<Qwen3_5State>),
@@ -133,30 +122,6 @@ impl LaneState {
     }
 }
 
-fn capture_gdn(gdns: &[GdnLayerState]) -> RuntimeResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    gdns.iter()
-        .map(|g| {
-            Ok((
-                copy_buf_host(&g.conv_bf16)?,
-                copy_buf_host(&g.recurrent_f32)?,
-            ))
-        })
-        .collect()
-}
-
-fn restore_gdn(gdns: &mut [GdnLayerState], src: &[(Vec<u8>, Vec<u8>)]) -> RuntimeResult<()> {
-    if gdns.len() != src.len() {
-        return Err(RuntimeError::PersistCorrupt(
-            "snapshot GDN layer count mismatch".into(),
-        ));
-    }
-    for (dst, (conv, rec)) in gdns.iter_mut().zip(src.iter()) {
-        dst.conv_bf16.copy_from_host(conv)?;
-        dst.recurrent_f32.copy_from_host(rec)?;
-    }
-    Ok(())
-}
-
 pub enum TargetModel {
     Qwen3_5(Qwen3_5Model),
     Qwen4(Box<Qwen4Model>),
@@ -167,40 +132,6 @@ pub struct LoadedModel {
     pub target: TargetModel,
     pub drafter: Option<DrafterModel>,
     pub kv_format: KvCacheStorage,
-}
-
-pub fn inspect_artifact_metadata(path: &Path) -> RuntimeResult<ModelMetadata> {
-    let reader = ArtifactReader::open(path)?;
-    let dir = reader.directory();
-    let w_bytes: u64 = dir
-        .objects
-        .iter()
-        .filter_map(|o| o.as_tensor())
-        .map(|t| t.bytes)
-        .sum();
-    let cfg = &dir
-        .components
-        .get("text")
-        .ok_or_else(|| RuntimeError::InvalidOptions("artifact missing 'text' component".into()))?
-        .config;
-    let arch_name = cfg
-        .get("architectures")
-        .and_then(|v| v.as_array()?.first()?.as_str())
-        .unwrap_or("");
-    let model_type = cfg.get("model_type").and_then(|v| v.as_str()).unwrap_or("");
-    let arch = resolve_architecture(arch_name, model_type)?;
-    let get_u64 = |k, def| cfg.get(k).and_then(|v| v.as_u64()).unwrap_or(def);
-    let eos = cfg
-        .get("eos_token_id")
-        .and_then(|v| v.as_i64())
-        .map(|v| v as i32);
-    Ok(ModelMetadata {
-        arch,
-        vocab_size: get_u64("vocab_size", 0) as usize,
-        max_position_embeddings: get_u64("max_position_embeddings", 2048) as u32,
-        eos_token_id: eos,
-        weights_bytes: w_bytes,
-    })
 }
 
 impl LoadedModel {
@@ -351,6 +282,23 @@ impl LoadedModel {
         })
     }
 
+    pub fn forward_prefill(
+        &self,
+        ctx: &CudaContext,
+        st: &CudaStream,
+        lane: &mut LaneState,
+        toks: &[i32],
+        ablate: bool,
+    ) -> RuntimeResult<Vec<f32>> {
+        if self.drafter.is_none()
+            && let (TargetModel::Qwen3_5(m), TargetState::Qwen3_5(s)) =
+                (&self.target, &mut lane.target)
+        {
+            return Ok(m.forward_last(ctx, st, s, toks, None, ablate)?);
+        }
+        self.forward_and_ingest(ctx, st, lane, toks, ablate)
+    }
+
     pub fn forward_and_ingest(
         &self,
         ctx: &CudaContext,
@@ -462,6 +410,10 @@ impl LoadedModel {
             ));
         }
         let mut lane = self.new_state(ctx, max_ctx.max(toks.len()))?;
+        if let (TargetModel::Qwen3_5(m), TargetState::Qwen3_5(s)) = (&self.target, &mut lane.target)
+        {
+            return Ok(m.forward_last(ctx, st, s, toks, None, ablate)?);
+        }
         let vocab = self.vocab_size();
         let all = self.forward(ctx, st, &mut lane, toks, ablate)?;
         Ok(all[all.len() - vocab..].to_vec())

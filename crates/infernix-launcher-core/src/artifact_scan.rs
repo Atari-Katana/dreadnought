@@ -227,6 +227,15 @@ pub fn inspect_infernix_file(path: &Path) -> Option<ArtifactEntry> {
 
 fn infer_family(arch: Option<&str>, name: &str) -> String {
     let lower = name.to_ascii_lowercase();
+    if lower.contains("qwen3.6") {
+        if lower.contains("27b") {
+            return "qwen3.6-27b".into();
+        }
+        if lower.contains("35b") {
+            return "qwen3.6-35b-a3b".into();
+        }
+        return "qwen3.6".into();
+    }
     if let Some(a) = arch {
         if a.contains("Inkling2") || lower.contains("inkling") {
             return "inkling2-mini".into();
@@ -247,8 +256,6 @@ fn infer_family(arch: Option<&str>, name: &str) -> String {
         "qwen4-35b-a3b".into()
     } else if lower.contains("qwen3.8") {
         "qwen3.8-27b".into()
-    } else if lower.contains("qwen3.6") {
-        "qwen3.6-35b-a3b".into()
     } else if lower.contains("qwen3.5") {
         "qwen3.5".into()
     } else {

@@ -6,11 +6,11 @@ use infernix_artifact::ablate_sidecar::AblateSidecar;
 use infernix_artifact::peft_lora::PeftLoraAdapter;
 use infernix_artifact::reader::ArtifactReader;
 use infernix_core::cuda::{CudaContext, CudaStream};
+use infernix_core::host_system::query_vram_budget;
 use infernix_core::kv_format::KvCacheStorage;
 use infernix_ops::KernelCache;
 use infernix_ops::adapters::direction_cut_bf16;
-use infernix_ops::elementwise::embed_gather_bf16;
-use infernix_ops::norm_rope::RmsEpilogue;
+use infernix_ops::norm_rope::{RmsEpilogue, rmsnorm_bf16};
 
 use crate::ablate::upload_ablate_cuts;
 use crate::error::{ModelError, ModelResult};
@@ -26,6 +26,7 @@ use crate::qwen3_5_config::{FfnConfig, MixerKind, Qwen3_5Config, parse_qwen3_5_c
 use crate::qwen3_5_weights::{
     AttentionWeights, FfnWeights, MixerWeights, Qwen3_5Weights, bind_qwen3_5_weights,
 };
+use crate::weight_placement::{gather_embeddings_bf16, plan_text_weight_placement};
 use crate::weights_loader::ArtifactWeightStore;
 
 /// Active GPU sequence state across all Qwen3.5 FullAttention and GDN layers.
@@ -63,7 +64,15 @@ impl Qwen3_5Model {
         let reader = ArtifactReader::open(path)?;
         let dir = reader.directory().clone();
         let config = parse_qwen3_5_config(&dir, opts)?;
-        let mut store = ArtifactWeightStore::load_all(ctx, &reader, &[])?;
+        let vram_free = query_vram_budget(ctx)
+            .map(|b| b.device_free)
+            .unwrap_or(u64::MAX);
+        let placement =
+            plan_text_weight_placement(&dir, vram_free, opts.vision, opts.embedding_host);
+        let skip: &[&str] = if opts.vision { &[] } else { &["vision/"] };
+        let host_id_storage = placement.embed_object_id.as_deref();
+        let host_ids: Vec<&str> = host_id_storage.into_iter().collect();
+        let mut store = ArtifactWeightStore::load_with_options(ctx, &reader, &[], skip, &host_ids)?;
         if let Some(lora_path) = &opts.lora {
             let lora = PeftLoraAdapter::load(lora_path)?;
             store.attach_peft_lora(ctx, &lora)?;
@@ -137,6 +146,41 @@ impl Qwen3_5Model {
         positions_3d: Option<&[i32]>,
         apply_ablate: bool,
     ) -> ModelResult<Vec<f32>> {
+        self.forward_impl(
+            ctx,
+            stream,
+            state,
+            tokens,
+            positions_3d,
+            apply_ablate,
+            false,
+        )
+    }
+
+    /// Executes Qwen3.5 forward pass returning only the final token's `[vocab_size]` FP32 logits.
+    pub fn forward_last(
+        &self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        state: &mut Qwen3_5State,
+        tokens: &[i32],
+        positions_3d: Option<&[i32]>,
+        apply_ablate: bool,
+    ) -> ModelResult<Vec<f32>> {
+        self.forward_impl(ctx, stream, state, tokens, positions_3d, apply_ablate, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_impl(
+        &self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        state: &mut Qwen3_5State,
+        tokens: &[i32],
+        positions_3d: Option<&[i32]>,
+        apply_ablate: bool,
+        last_only: bool,
+    ) -> ModelResult<Vec<f32>> {
         if tokens.is_empty() {
             return Err(ModelError::InvalidInput("empty token slice".into()));
         }
@@ -146,19 +190,19 @@ impl Qwen3_5Model {
             stream,
         };
         let t = tokens.len();
+        let logits_rows = if last_only { 1 } else { t };
         let cfg = &self.config.text;
         let (h, v) = (cfg.hidden_size as usize, cfg.vocab_size as usize);
         let sc = &mut state.scratch;
-        sc.ensure_forward(ctx, stream, t, h, v)?;
-        ForwardScratch::upload_i32(&mut sc.tok_i32, ctx, stream, tokens)?;
-        embed_gather_bf16(
+        sc.ensure_forward_with_logits(ctx, stream, t, logits_rows, h, v)?;
+        gather_embeddings_bf16(
             ex.cache,
             ctx,
             stream,
-            self.weights.token_embedding.direct_ptr()?,
-            sc.tok_i32.as_device_ptr(),
-            sc.hidden_bf16.as_device_ptr(),
-            t,
+            &self.weights.token_embedding,
+            tokens,
+            &mut sc.tok_i32,
+            &mut sc.hidden_bf16,
             h,
             v,
         )?;
@@ -301,23 +345,40 @@ impl Qwen3_5Model {
             }
         }
 
-        ex.rmsnorm(
-            &sc.hidden_bf16,
-            self.weights.final_norm.direct_ptr()?,
-            &sc.normed_bf16,
-            t,
-            h,
-            cfg.rms_norm_eps,
-            RmsEpilogue::Offset,
-        )?;
+        if last_only && t > 1 {
+            let last_hidden_ptr = sc.hidden_bf16.as_device_ptr() + ((t - 1) * h * 2) as u64;
+            rmsnorm_bf16(
+                ex.cache,
+                ctx,
+                stream,
+                last_hidden_ptr,
+                self.weights.final_norm.direct_ptr()?,
+                None,
+                sc.normed_bf16.as_device_ptr(),
+                1,
+                h,
+                cfg.rms_norm_eps,
+                RmsEpilogue::Offset,
+            )?;
+        } else {
+            ex.rmsnorm(
+                &sc.hidden_bf16,
+                self.weights.final_norm.direct_ptr()?,
+                &sc.normed_bf16,
+                t,
+                h,
+                cfg.rms_norm_eps,
+                RmsEpilogue::Offset,
+            )?;
+        }
         ex.project_f32(
             &self.weights.output_head,
             &sc.normed_bf16,
-            t,
+            logits_rows,
             &sc.logits_f32,
         )?;
         state.past_len += t;
-        ex.download_f32(&state.scratch.logits_f32, t * v)
+        ex.download_f32(&state.scratch.logits_f32, logits_rows * v)
     }
 
     #[allow(clippy::too_many_arguments)]

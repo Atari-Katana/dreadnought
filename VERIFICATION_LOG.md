@@ -48,3 +48,36 @@ Chronological log of verified builds, hardware tests, real checkpoint runs, and 
 - **Linux Packaging:** `PREFIX=/tmp/infernix_pkg_test ./packaging/linux/install.sh` (`exit 0`, all 6 binaries `--help` checked, cleaned).
 - **Live Network & Downloader (`live_download_and_hub` 2/2):** live GitHub Releases API (`latest=windows-2026.12.07`), HF Hub probes (`hf-internal-testing/tiny-random-gpt2` 10 files; `Wallawalla47/Qwen3.5-9B-Infernix` HTTP 404 both unauth/auth), local Axum HTTP `Range` pause/resume + streaming SHA-256 pass & corruption rejection.
 - **User-Space CUDA Toolkit `13.4.3`:** Installed to `~/.local/cuda-13.4` (`nvcc release 13.4, V13.4.92`, `7.8G`), verified compiling and running `sm_120a` on `NVIDIA GeForce RTX 5060 Ti` with default GCC `16.2.1` (`DEFAULT_GPP=PASS`).
+
+## 5. `Qwen3.6-27B` NVFP4 Default Model Integration & RTX 5060 Ti E2E
+- **Conversion & Validation (`models/Qwen3.6-27B-nvfp4.infernix`):**
+  - Retargeted 16 dangling blob symlinks in `models/Qwen3.6-27B/blobs/` to `/home/davidjackson/.cache/huggingface/hub/blobs/`.
+  - `./target/release/infernix-tools convert-safetensors --input-dir models/Qwen3.6-27B/snapshots/1cda14dd71a3f47115850eb790f416f165da1cb5 --output models/Qwen3.6-27B-nvfp4.infernix --dtype nvfp4`: `converted 1184 tensors + 6 resources` (`16.44 GiB`, `1 shards`, `1190 objects`, `1296 bindings`).
+  - `./target/release/infernix-tools validate models/Qwen3.6-27B-nvfp4.infernix`: `1 shards, 1190 objects (16.44 GiB verified bytes)` (`exit 0`).
+- **Default-Model & 16 GiB VRAM Placement Verification:**
+  - `./target/release/infernix-serve --plan - --kv-dtype fp8 --max-context 4096 --kv-capacity 4096` (no positional `<model>` arg): `"arch": "Qwen3_5ForCausalLM"`, `"fits": true`, `vram.weights_bytes=14451566340` (`13.46 GiB`, vision skipped, `text/token_embedding` placed on host RAM), `vram.kv_tokens=4096`, `vram.planned_bytes=14756593664`, `ram.planned_bytes=2542796800` (`2.37 GiB`).
+  - `./target/release/infernix --prompt "The capital of France is" --max-new 16 --greedy --kv-dtype fp8 --max-context 512 --kv-capacity 512` (no positional `<model>` arg): exited `0`, output `" Paris.\n\n<think>\n\n</think>\n\nThat is correct. **Paris** is the"` (`prompt=5 completion=16 finish=Length elapsed=19.11 s`).
+  - Live `./target/release/infernix-launcher --no-browser --port 18234`: auto-seeded `~/.infernix-launcher/infernix-launcher.json` (`default_model: "Qwen3.6-27B"`, `autoload: true`, `load_timeout_s: 600`), reached `"status": "ready"` (`model_name: "Qwen3.6-27B-nvfp4"` in `276.9s`), served `POST /v1/chat/completions` for both explicit `"model": "Qwen3.6-27B"` (`Paris...`) and omitted `"model"` (`4...`), and exited cleanly on `SIGTERM`.
+- **Full Gate (`python3 scripts/audit_repo.py --full`, Windows cross-check, `./launch.sh --check-only`):**
+  - `python3 scripts/audit_repo.py --full`: exited `0`, **64 test runs, 106 passed, 0 failed, 0 ignored**, all `<= 500` lines (`max = 499`).
+  - `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu`: exited `0`.
+  - `./launch.sh --check-only`: exited `0`.
+
+## 6. `launch.sh` End-to-End Audit, Fixes & Re-Verification
+- **Defects Found & Fixed:**
+  1. **Orphaned child processes & stale lockfiles on `SIGTERM`:** `apps/infernix-launcher/src/main.rs` and `apps/infernix-serve/src/main.rs` only handled `ctrl_c()`, ignoring `SIGTERM` sent by `launch_runner.py` (`proc.terminate()`). Added `#[cfg(unix)]` `SIGTERM` + `ctrl_c()` `shutdown_signal()` and joined `autoload_handle` before `shutdown()` in `crates/infernix-launcher-core/src/server.rs`.
+  2. **Busy port false-readiness:** `scripts/launch_runner.py` probed HTTP before confirming the bind port was free, so an existing listener on port `1337` or `1234` made `launch.sh` report `READY` for the wrong process. Added pre-spawn `check_port_available(host, port)`.
+  3. **IPv6 & `0.0.0.0` / `::` bind/probe bugs:** `BoundLauncherServer::bind` and `BoundHttpServer::bind` concatenated `format!("{host}:{port}")`, and `launch_runner.py` probed raw `::` / `0.0.0.0` / `::1` without bracket formatting or loopback mapping. Switched Rust listeners to tuple `(host, port)` binding and added `format_url_host` / `probe_url_host`.
+  4. **Missing browser launch & CORS preflight blocking:** Wired best-effort `maybe_open_browser` in `apps/infernix-launcher/src/main.rs` (skipping headless Linux sessions without `DISPLAY`/`WAYLAND_DISPLAY`) and bypassed auth/model-load on `OPTIONS` preflights in `crates/infernix-launcher-core/src/public_api.rs`.
+  5. **Cargo build cache stamp & WebUI staleness:** `scripts/launch_runner.py` previously left `BUILD` uncached when incremental Cargo skipped relinking binaries, and ignored `.html` changes; added `.launch-build.stamp` (`t_before`) + `.html` tracking + `vite.config.ts`/`tsconfig.json`/`package-lock.json` tracking in `scripts/launch_probes.py`, and cleared stale `crates/s` sparklines after `stage_build`.
+  6. **Narrow-terminal TUI wrapping, relative paths, & shutdown races:** Made `scripts/launch_tui.py` clamp `box_w` to terminal columns (`56..=96`), resolved caller-CWD relative paths (`--data-dir`, `--serve`, `INFERNIX_DEFAULT_MODEL`) and `--flag=value` deduplication in `scripts/launch_runner.py`, guarded log streaming with a lock + `stop_child()` `SIGKILL` fallback, and hardened `launch.sh` for symlinks and unset `HOME`.
+- **Verification Results After Final Edit:**
+  - `python3 scripts/audit_repo.py`: exited `0` (**288** tracked files, **74,227** lines, all `<= 500`).
+  - `cargo fmt --all -- --check`: exited `0`.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exited `0`.
+  - `cargo check --workspace --all-targets --target x86_64-pc-windows-gnu`: exited `0`.
+  - `cargo build --release --workspace --bins`: exited `0`.
+  - `python3 scripts/test_launch_e2e.py`: **6/6 passed** (`help`, `check_only_cached_and_no_spark_leak`, `pty_narrow_and_wide` 80 & 110 cols, `busy_port_fails_fast`, `hosts_relative_cwd_and_clean_shutdown` for `0.0.0.0`/`::1`/`::`, `missing_serve_model_fails_fast`).
+  - `cargo test -p infernix-launcher --test launch_sh_e2e`: **1/1 passed** (live `./launch.sh --serve` + `INFERNIX_DEFAULT_MODEL`, launcher WebUI + CORS `OPTIONS` preflight with API key + child `infernix-serve` GPU inference + `SIGINT` teardown verifying child PID exit and lockfile removal).
+  - `(cd apps/infernix-launcher/web && npm run typecheck)` & `./launch.sh --check-only` (x2 cached): exited `0`.
+  - Workspace `cargo test`: **102 passed** across `infernix-artifact`, `infernix-certify`, `infernix-core`, `infernix-launcher`, `infernix-launcher-core`, `infernix-media`, `infernix-models` (non-drafter suites), `infernix-ops`, `infernix-product`, `infernix-runtime`, `infernix-serving`, `infernix-text`, and `infernix-tools`; `-p infernix-models --test drafter_gpu` (**0/5**, `ShapeMismatch` host-resident embedding) could not verify on GPU while the user's running `Qwen3.6-27B` `infernix-serve` on port `1337` leaves `< 1 GiB` free VRAM (`VRAM_EMBED_HEADROOM_BYTES`).

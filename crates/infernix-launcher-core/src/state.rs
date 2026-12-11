@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +49,7 @@ pub struct LauncherApp {
     pub release: Mutex<ReleaseInfo>,
     pub activity: Mutex<VecDeque<ProxyActivityEntry>>,
     pub events_tx: broadcast::Sender<String>,
+    pub skip_autoload: AtomicBool,
     switch_lock: tokio::sync::Mutex<()>,
     ui_html: Option<String>,
 }
@@ -93,6 +95,7 @@ impl LauncherApp {
             release: Mutex::new(release),
             activity: Mutex::new(VecDeque::with_capacity(200)),
             events_tx,
+            skip_autoload: AtomicBool::new(false),
             switch_lock: tokio::sync::Mutex::new(()),
             ui_html: embedded_ui_html,
         });

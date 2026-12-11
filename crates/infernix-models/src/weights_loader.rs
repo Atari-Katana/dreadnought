@@ -7,7 +7,6 @@ use std::sync::Arc;
 use infernix_artifact::formats::describe_tensor;
 use infernix_artifact::peft_lora::PeftLoraAdapter;
 use infernix_artifact::reader::ArtifactReader;
-use infernix_artifact::safetensors::SafetensorsDType;
 use infernix_artifact::schema::{ActivationPolicy, Directory, ObjectHandle};
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream, DeviceBuffer, PinnedHostBuffer};
 use infernix_core::dtype::dtype_size;
@@ -17,6 +16,7 @@ use infernix_ops::adapters::{lora_add_bf16, slice_2d_bf16};
 use infernix_ops::linear::{LinearOutDType, linear};
 
 use crate::error::{ModelError, ModelResult};
+use crate::weight_placement::{map_peft_module_to_binding, peft_lora_to_bf16};
 
 /// Backing device (or host-pinned) allocation for one `TensorObject`.
 pub struct LoadedTensorObject {
@@ -26,6 +26,8 @@ pub struct LoadedTensorObject {
     pub host_pinned: Option<PinnedHostBuffer>,
     /// Row-major host mirror if small auxiliary buffer needs CPU inspection (empty by default).
     pub raw_bytes: Option<Vec<u8>>,
+    /// Full host-resident payload when a tensor is intentionally kept off GPU (e.g. `token_embedding`).
+    pub host_bytes: Option<Arc<Vec<u8>>>,
 }
 
 /// Optional PEFT LoRA adapter uploaded to device memory for one logical projection.
@@ -53,6 +55,11 @@ pub enum DeviceWeightBacking {
         rows: usize,
         cols: usize,
     },
+    /// Host-resident contiguous BF16 matrix (e.g. offloaded `text/token_embedding`).
+    HostBf16 {
+        host_bytes: Arc<Vec<u8>>,
+        geom: WeightGeometry,
+    },
 }
 
 /// Bound logical parameter ready for GPU execution.
@@ -72,12 +79,17 @@ impl DeviceWeight {
                 name: self.name.clone(),
                 detail: "expected direct contiguous tensor, found quantized row slice".into(),
             }),
+            DeviceWeightBacking::HostBf16 { .. } => Err(ModelError::ShapeMismatch {
+                name: self.name.clone(),
+                detail: "expected device-resident tensor, found host-resident BF16".into(),
+            }),
         }
     }
 
     pub fn dims_2d(&self) -> ModelResult<(usize, usize)> {
         match &self.backing {
-            DeviceWeightBacking::Direct { geom, .. } => {
+            DeviceWeightBacking::Direct { geom, .. }
+            | DeviceWeightBacking::HostBf16 { geom, .. } => {
                 if geom.shape.len() != 2 {
                     return Err(ModelError::ShapeMismatch {
                         name: self.name.clone(),
@@ -155,6 +167,12 @@ impl DeviceWeight {
                 )?;
                 stream.synchronize()?;
             }
+            DeviceWeightBacking::HostBf16 { .. } => {
+                return Err(ModelError::ShapeMismatch {
+                    name: self.name.clone(),
+                    detail: "cannot execute device linear() on host-resident BF16 tensor".into(),
+                });
+            }
         }
         if let Some(lora) = &self.lora
             && out_dtype == LinearOutDType::Bf16
@@ -208,6 +226,18 @@ impl ArtifactWeightStore {
         reader: &ArtifactReader,
         keep_host_bytes_for_prefix: &[&str],
     ) -> ModelResult<Self> {
+        Self::load_with_options(ctx, reader, keep_host_bytes_for_prefix, &[], &[])
+    }
+
+    /// Loads tensor objects onto GPU while optionally skipping `skip_prefixes` or keeping
+    /// `host_only_ids` in host RAM instead of allocating device VRAM.
+    pub fn load_with_options(
+        ctx: &CudaContext,
+        reader: &ArtifactReader,
+        keep_host_bytes_for_prefix: &[&str],
+        skip_prefixes: &[&str],
+        host_only_ids: &[&str],
+    ) -> ModelResult<Self> {
         let dir = reader.directory();
         let mut objects = Vec::with_capacity(dir.objects.len());
         for (idx, obj) in dir.objects.iter().enumerate() {
@@ -218,11 +248,34 @@ impl ArtifactWeightStore {
                     device_buf: None,
                     host_pinned: None,
                     raw_bytes: None,
+                    host_bytes: None,
                 });
                 continue;
             };
             let geom = describe_tensor(tobj)?;
+            if skip_prefixes.iter().any(|p| tobj.id.starts_with(p)) {
+                objects.push(LoadedTensorObject {
+                    id: tobj.id.clone(),
+                    geom,
+                    device_buf: None,
+                    host_pinned: None,
+                    raw_bytes: None,
+                    host_bytes: None,
+                });
+                continue;
+            }
             let raw = reader.read_object(ObjectHandle(idx))?;
+            if host_only_ids.iter().any(|id| tobj.id == *id) {
+                objects.push(LoadedTensorObject {
+                    id: tobj.id.clone(),
+                    geom,
+                    device_buf: None,
+                    host_pinned: None,
+                    raw_bytes: None,
+                    host_bytes: Some(Arc::new(raw)),
+                });
+                continue;
+            }
             let mut dbuf = DeviceBuffer::alloc(ctx, raw.len())?;
             dbuf.copy_from_host(&raw)?;
             let keep = keep_host_bytes_for_prefix
@@ -234,6 +287,7 @@ impl ArtifactWeightStore {
                 device_buf: Some(dbuf),
                 host_pinned: None,
                 raw_bytes: keep.then_some(raw),
+                host_bytes: None,
             });
         }
         Ok(Self {
@@ -249,24 +303,9 @@ impl ArtifactWeightStore {
         ctx: &CudaContext,
         adapter: &PeftLoraAdapter,
     ) -> ModelResult<()> {
-        let to_bf16_raw = |raw: &[u8]| -> ModelResult<Vec<u8>> {
-            match adapter.dtype {
-                SafetensorsDType::BF16 => Ok(raw.to_vec()),
-                SafetensorsDType::F32 => Ok(raw
-                    .chunks_exact(4)
-                    .flat_map(|c| {
-                        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                        half::bf16::from_f32(v).to_bits().to_le_bytes()
-                    })
-                    .collect()),
-                other => Err(ModelError::InvalidConfig(format!(
-                    "unsupported LoRA adapter dtype {other:?}"
-                ))),
-            }
-        };
         for (mod_path, m) in &adapter.modules {
-            let a_raw = to_bf16_raw(&m.lora_a_raw)?;
-            let b_raw = to_bf16_raw(&m.lora_b_raw)?;
+            let a_raw = peft_lora_to_bf16(adapter.dtype, &m.lora_a_raw)?;
+            let b_raw = peft_lora_to_bf16(adapter.dtype, &m.lora_b_raw)?;
             let mut a_buf = DeviceBuffer::alloc(ctx, a_raw.len())?;
             a_buf.copy_from_host(&a_raw)?;
             let mut b_buf = DeviceBuffer::alloc(ctx, b_raw.len())?;
@@ -328,15 +367,8 @@ impl ArtifactWeightStore {
                 detail: format!("expected qtype {req_qt:?}, got {:?}", obj.geom.format),
             });
         }
-        let dbuf = obj
-            .device_buf
-            .as_ref()
-            .ok_or_else(|| ModelError::ShapeMismatch {
-                name: name.to_owned(),
-                detail: "weight object has no device buffer".into(),
-            })?;
         let obj_elems: u64 = obj.geom.shape.iter().product();
-        let backing =
+        let backing = if let Some(dbuf) = obj.device_buf.as_ref() {
             if part.begin == 0 && part.end == obj_elems && obj.geom.shape == expected_shape {
                 DeviceWeightBacking::Direct {
                     device_ptr: dbuf.as_device_ptr(),
@@ -376,7 +408,30 @@ impl ArtifactWeightStore {
                         obj.id, obj.geom.shape
                     ),
                 });
-            };
+            }
+        } else if let Some(host_bytes) = obj.host_bytes.as_ref() {
+            if part.begin == 0
+                && part.end == obj_elems
+                && obj.geom.shape == expected_shape
+                && obj.geom.format == QType::Bf16
+                && obj.geom.layout == QuantLayout::Contiguous
+            {
+                DeviceWeightBacking::HostBf16 {
+                    host_bytes: Arc::clone(host_bytes),
+                    geom: obj.geom.clone(),
+                }
+            } else {
+                return Err(ModelError::ShapeMismatch {
+                    name: name.to_owned(),
+                    detail: format!("unsupported host-resident binding on '{}'", obj.id),
+                });
+            }
+        } else {
+            return Err(ModelError::ShapeMismatch {
+                name: name.to_owned(),
+                detail: "weight object has no device or host buffer".into(),
+            });
+        };
 
         let policy = dir
             .uses
@@ -421,31 +476,4 @@ fn dtype_size_for_qtype(q: QType, name: &str) -> ModelResult<u64> {
         }
     };
     Ok(dtype_size(dt) as u64)
-}
-
-fn map_peft_module_to_binding(mod_path: &str) -> String {
-    let trimmed = mod_path
-        .strip_prefix("model.language_model.")
-        .or_else(|| mod_path.strip_prefix("model."))
-        .unwrap_or(mod_path);
-    let parts: Vec<&str> = trimmed.split('.').collect();
-    if parts.len() == 4 && parts[0] == "layers" {
-        let layer = parts[1];
-        let leaf = match (parts[2], parts[3]) {
-            ("self_attn", "q_proj") => "attention/query",
-            ("self_attn", "k_proj") => "attention/key",
-            ("self_attn", "v_proj") => "attention/value",
-            ("self_attn", "o_proj") => "attention/output",
-            ("mlp", "gate_proj") => "mlp/gate",
-            ("mlp", "up_proj") => "mlp/up",
-            ("mlp", "down_proj") => "mlp/down",
-            ("linear_attn", "in_proj_z") => "gdn/z",
-            ("linear_attn", "in_proj_a") => "gdn/a_projection",
-            ("linear_attn", "in_proj_b") => "gdn/b_projection",
-            ("linear_attn", "out_proj") => "gdn/output",
-            _ => return trimmed.replace('.', "/"),
-        };
-        return format!("text/layers/{layer}/{leaf}");
-    }
-    trimmed.replace('.', "/")
 }

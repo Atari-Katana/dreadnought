@@ -66,46 +66,86 @@ impl Engine {
         let host_snap = host_memory_snapshot()?;
         let meta = inspect_artifact_metadata(artifact_path)?;
 
-        let kv_page_group_bytes = infernix_artifact::reader::ArtifactReader::open(artifact_path)
-            .ok()
-            .and_then(|r| {
-                let cfg = &r.directory().components.get("text")?.config;
-                let hd = cfg
-                    .get("head_dim")?
-                    .as_i64()
-                    .and_then(|h| i32::try_from(h).ok())?;
-                if hd <= 0 {
-                    return None;
-                }
-                let layout =
-                    infernix_core::kv_format::paged_kv_storage_layout(opts.kv_format, hd).ok()?;
-                let nkv = cfg.get("num_key_value_heads")?.as_u64()? as usize;
-                let attn_layers = cfg
-                    .get("layer_types")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter(|t| t.as_str() == Some("full_attention"))
-                            .count()
-                    })
-                    .unwrap_or_else(|| {
-                        cfg.get("num_hidden_layers")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(1) as usize
-                    })
-                    .max(1);
-                Some(attn_layers * nkv * 64 * layout.physical_bytes_per_token_head())
-            })
-            .unwrap_or(4 << 20);
+        let (placement, kv_page_group_bytes, gdn_state_bytes) =
+            infernix_artifact::reader::ArtifactReader::open(artifact_path)
+                .ok()
+                .map(|r| {
+                    let dir = r.directory();
+                    let pl = infernix_models::weight_placement::plan_text_weight_placement(
+                        dir,
+                        vram_snap.device_free,
+                        false,
+                        false,
+                    );
+                    let cfg = dir.components.get("text").map(|c| &c.config);
+                    let kv_page = cfg
+                        .and_then(|cfg| {
+                            let hd = cfg
+                                .get("head_dim")?
+                                .as_i64()
+                                .and_then(|h| i32::try_from(h).ok())?;
+                            if hd <= 0 {
+                                return None;
+                            }
+                            let layout = infernix_core::kv_format::paged_kv_storage_layout(
+                                opts.kv_format,
+                                hd,
+                            )
+                            .ok()?;
+                            let nkv = cfg.get("num_key_value_heads")?.as_u64()? as usize;
+                            let attn_layers = cfg
+                                .get("layer_types")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter(|t| t.as_str() == Some("full_attention"))
+                                        .count()
+                                })
+                                .unwrap_or_else(|| {
+                                    cfg.get("num_hidden_layers")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(1) as usize
+                                })
+                                .max(1);
+                            Some(attn_layers * nkv * 64 * layout.physical_bytes_per_token_head())
+                        })
+                        .unwrap_or(4 << 20);
+                    let gdn_bytes = cfg
+                        .and_then(|cfg| {
+                            let lin_layers = cfg
+                                .get("layer_types")
+                                .and_then(|v| v.as_array())?
+                                .iter()
+                                .filter(|t| t.as_str() == Some("linear_attention"))
+                                .count();
+                            let vh = cfg.get("linear_num_value_heads")?.as_u64()? as usize;
+                            let kd = cfg.get("linear_key_head_dim")?.as_u64()? as usize;
+                            let vd = cfg.get("linear_value_head_dim")?.as_u64()? as usize;
+                            Some(lin_layers * vh * kd * vd * 4)
+                        })
+                        .unwrap_or(0);
+                    (pl, kv_page, gdn_bytes)
+                })
+                .unwrap_or((
+                    infernix_models::weight_placement::WeightPlacementPlan {
+                        device_bytes: meta.weights_bytes,
+                        host_bytes: 0,
+                        skipped_vision_bytes: 0,
+                        host_embedding: false,
+                        embed_object_id: None,
+                    },
+                    4 << 20,
+                    0,
+                ));
 
         let curve = SequenceCapacityCurve {
             main_page_tokens: 64,
             minimum_main_page_groups: 1,
             maximum_main_page_groups: (meta.max_position_embeddings / 64).max(1),
-            minimum_device_reservation_bytes: 16 << 20,
+            minimum_device_reservation_bytes: (16 << 20) + gdn_state_bytes,
             bytes_per_additional_main_page_group: kv_page_group_bytes,
         };
-        let planned_dev_weights = planned_start_device_bytes(&[meta.weights_bytes]);
+        let planned_dev_weights = planned_start_device_bytes(&[placement.device_bytes]);
         let free_after_weights =
             (vram_snap.device_free as usize).saturating_sub(planned_dev_weights as usize);
         let headroom = 64usize << 20;
@@ -121,7 +161,7 @@ impl Engine {
                 budget_bytes: None,
             },
             vram: EnginePlanVram {
-                weights_bytes: meta.weights_bytes,
+                weights_bytes: placement.device_bytes,
                 minimum_reservation_bytes: curve.minimum_device_reservation_bytes,
                 bytes_per_page_group: curve.bytes_per_additional_main_page_group,
                 page_group_tokens: curve.main_page_tokens,
@@ -150,7 +190,7 @@ impl Engine {
                 plan.error = Some(e.to_string());
             }
         }
-        plan_ram_totals(&mut plan, 0);
+        plan_ram_totals(&mut plan, placement.host_bytes);
         Ok(plan)
     }
 

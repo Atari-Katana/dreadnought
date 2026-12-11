@@ -13,6 +13,7 @@ apps/infernix-launcher/web/dist/
 *.sock
 
 # Local model weights and artifacts
+/models/
 *.gguf
 *.safetensors
 *.infernix

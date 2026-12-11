@@ -34,10 +34,13 @@ struct PplOptions {
 
 fn usage(argv0: &str) -> String {
     format!(
-        "usage: {argv0} <model.infernix> (--text FILE | --corpus FILE) [options]\n\
+        "usage: {argv0} [<model.infernix>] (--text FILE | --corpus FILE) [options]\n\
+         default model: {} (or set {})\n\
          options: --context N (default 4096), --stride N (default 2048), --prefill-chunk N,\n\
          --device N (default 0), --kv-dtype bf16|int8|fp8|nvfp4|k8v4|vq2|k4v2|bf16p,\n\
-         --logits-dtype fp32|bf16, --quick, --output FILE, --help"
+         --logits-dtype fp32|bf16, --quick, --output FILE, --help",
+        infernix_product::default_model::DEFAULT_MODEL_FILENAME,
+        infernix_product::default_model::DEFAULT_MODEL_ENV,
     )
 }
 
@@ -104,7 +107,14 @@ fn parse_args(args: &[String]) -> Result<PplOptions, String> {
         return Ok(opts);
     }
     if opts.artifact.as_os_str().is_empty() {
-        return Err("missing <model.infernix>".into());
+        if let Some(def_path) = infernix_product::default_model::resolve_default_model_path() {
+            opts.artifact = def_path;
+        } else {
+            return Err(format!(
+                "missing <model.infernix> (default {} not found)",
+                infernix_product::default_model::DEFAULT_MODEL_FILENAME
+            ));
+        }
     }
     if opts.text.is_none() && opts.corpus.is_none() {
         return Err("specify --text FILE or --corpus FILE".into());

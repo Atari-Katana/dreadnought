@@ -2,6 +2,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Request, State};
@@ -172,8 +173,9 @@ pub struct BoundLauncherServer {
 
 impl BoundLauncherServer {
     pub async fn bind(app: Arc<LauncherApp>) -> std::io::Result<Self> {
-        let addr = format!("{}:{}", app.effective_host(), app.effective_port());
-        let listener = TcpListener::bind(&addr).await?;
+        let host = app.effective_host();
+        let port = app.effective_port();
+        let listener = TcpListener::bind((host.as_str(), port)).await?;
         let local_addr = listener.local_addr()?;
         Ok(Self {
             listener,
@@ -200,6 +202,35 @@ impl BoundLauncherServer {
             }
         });
 
+        let autoload_target = if self.app.skip_autoload.load(Ordering::Acquire) {
+            None
+        } else {
+            let st = self.app.store.lock().unwrap();
+            if st.config.settings.autoload {
+                st.config.settings.default_model.clone()
+            } else {
+                None
+            }
+        };
+        let autoload_app = Arc::clone(&self.app);
+        let autoload_handle = autoload_target.map(|target_name| {
+            tokio::spawn(async move {
+                let cfg_id = {
+                    let lib = autoload_app.library.lock().unwrap();
+                    crate::routing::find_config_by_name(&target_name, &lib.configs, &lib.artifacts)
+                        .map(|c| c.id.clone())
+                };
+                if let Some(id) = cfg_id {
+                    let _ = autoload_app.load_model(&id).await;
+                } else {
+                    autoload_app.emit_event(
+                        "autoload",
+                        format!("default_model '{target_name}' not found in library"),
+                    );
+                }
+            })
+        });
+
         let router = build_launcher_router(Arc::clone(&self.app));
         let res = axum::serve(
             self.listener,
@@ -208,6 +239,10 @@ impl BoundLauncherServer {
         .with_graceful_shutdown(shutdown)
         .await;
 
+        if let Some(h) = autoload_handle {
+            h.abort();
+            let _ = h.await;
+        }
         bg_handle.abort();
         self.app.shutdown().await;
         res

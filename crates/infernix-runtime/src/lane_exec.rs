@@ -195,7 +195,7 @@ pub fn run_prefill_chunk(
     let end = (active.prefill_cursor + chunk_max.max(1)).min(active.req.prompt_tokens.len());
     let chunk = &active.req.prompt_tokens[active.prefill_cursor..end];
     let ablate = active.req.apply_ablate.unwrap_or(apply_ablate_default);
-    let logits = model.forward_and_ingest(ctx, stream, &mut active.lane_state, chunk, ablate)?;
+    let logits = model.forward_prefill(ctx, stream, &mut active.lane_state, chunk, ablate)?;
     let vocab = model.vocab_size();
     active.prefill_cursor = end;
     active.sched.prefill_remaining_tokens = (active.req.prompt_tokens.len() - end) as u32;

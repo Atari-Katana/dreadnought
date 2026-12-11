@@ -10,6 +10,28 @@ use infernix_runtime::engine::Engine;
 use infernix_serving::prompt_bridge::ServingContext;
 use infernix_serving::server::BoundHttpServer;
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 fn run_serve() -> Result<i32, String> {
     let args: Vec<String> = std::env::args().collect();
     let argv0 = args.first().map(String::as_str).unwrap_or("infernix-serve");
@@ -59,9 +81,7 @@ fn run_serve() -> Result<i32, String> {
             ctx.options.causal_scoring
         );
         server
-            .serve_until(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+            .serve_until(shutdown_signal())
             .await
             .map_err(|e| format!("HTTP server error: {e}"))
     });

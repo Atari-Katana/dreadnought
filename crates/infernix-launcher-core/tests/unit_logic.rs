@@ -8,11 +8,14 @@ use infernix_launcher_core::args::{
     command_line_for_display, context_length, find_flag, flag_value, ps_quote, remove_flag,
     render_launch_script_ps1, render_launch_script_sh, set_flag, strip_managed_flags,
 };
-use infernix_launcher_core::artifact_scan::scan_artifact_dirs;
+use infernix_launcher_core::artifact_scan::{inspect_infernix_file, scan_artifact_dirs};
 use infernix_launcher_core::auth::{
     SessionStore, authenticate_key, create_api_key, is_loopback_peer, sha256_hex,
 };
+use infernix_launcher_core::default_seed::seed_default_model_from_path;
+use infernix_launcher_core::hf_hub::builtin_catalog;
 use infernix_launcher_core::routing::{resolve_requested_model, wildcard_match};
+use infernix_launcher_core::state::{LauncherApp, LauncherOptions};
 use infernix_launcher_core::store::{DataDirLock, LauncherStore};
 use infernix_launcher_core::types::{
     ApiKeyScope, ArtifactEntry, ArtifactKind, ChatRecord, EnvVar, ModelConfig, ModelRoute,
@@ -281,6 +284,100 @@ fn store_persistence_lock_and_artifact_scanner() {
     assert!(arts.iter().any(|a| a.kind == ArtifactKind::Ngram));
     assert!(arts.iter().any(|a| a.kind == ArtifactKind::Sidecar));
     assert!(!arts.iter().any(|a| a.path.contains("00002-of-00002")));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qwen36_default_catalog_family_and_first_run_seeding() {
+    use infernix_artifact::writer::{ArtifactWriteOptions, ArtifactWriter, ObjectWriteSpec};
+    use infernix_core::weight::{QType, QuantLayout};
+    use serde_json::{Map, json};
+
+    let cat = builtin_catalog();
+    assert_eq!(cat[0].id, "qwen3.6-27b");
+    assert_eq!(cat[0].repo, "Qwen/Qwen3.6-27B");
+
+    let dir = tmp_dir("q36seed");
+    let models_dir = dir.join("models");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&models_dir).unwrap();
+    let art_path = models_dir.join("Qwen3.6-27B-nvfp4.infernix");
+
+    let mut components = Map::new();
+    components.insert(
+        "text".into(),
+        json!({
+            "config": {
+                "architectures": ["Qwen3_5ForCausalLM"],
+                "model_type": "qwen3_5_text",
+                "vocab_size": 32,
+                "max_position_embeddings": 4096
+            }
+        }),
+    );
+    let mut bindings = Map::new();
+    bindings.insert(
+        "text/token_embedding".into(),
+        json!({ "object": "text/token_embedding" }),
+    );
+    let specs = vec![ObjectWriteSpec::Tensor {
+        id: "text/token_embedding".into(),
+        shape: vec![4, 4],
+        format: QType::Bf16,
+        layout: QuantLayout::Contiguous,
+    }];
+    let mut w = ArtifactWriter::create(
+        &art_path,
+        &specs,
+        ArtifactWriteOptions {
+            components,
+            bindings,
+            ..ArtifactWriteOptions::default()
+        },
+    )
+    .unwrap();
+    w.write_object("text/token_embedding", &[0u8; 32]).unwrap();
+    w.finish().unwrap();
+
+    let scanned = inspect_infernix_file(&art_path).unwrap();
+    assert_eq!(scanned.family, "qwen3.6-27b");
+
+    let app = LauncherApp::open(
+        LauncherOptions {
+            data_dir: data_dir.clone(),
+            host: Some("127.0.0.1".into()),
+            port: Some(0),
+            serve_executable: None,
+            ui_dir: None,
+            ablate_tool: None,
+            open_browser: false,
+            version: "0.1.0-test".into(),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(seed_default_model_from_path(&app, &art_path));
+    // Re-seeding once configured is a no-op.
+    assert!(!seed_default_model_from_path(&app, &art_path));
+
+    let st = app.store.lock().unwrap();
+    assert_eq!(
+        st.config.settings.default_model.as_deref(),
+        Some("Qwen3.6-27B")
+    );
+    assert!(st.config.settings.autoload);
+    assert_eq!(st.config.settings.model_dirs.len(), 1);
+    assert_eq!(
+        st.config.model_configs[0].alias.as_deref(),
+        Some("Qwen3.6-27B")
+    );
+    assert!(
+        st.config.model_configs[0]
+            .args
+            .contains(&"--kv-dtype".to_owned())
+    );
+    drop(st);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import json
+import os
 import pathlib
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -63,9 +65,14 @@ def stage_build(
 
     src_mtime = newest_mtime(
         [ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / "crates", ROOT / "apps"],
-        exts=(".rs", ".cu", ".cuh", ".toml", ".lock"),
+        exts=(".rs", ".cu", ".cuh", ".toml", ".lock", ".html"),
     )
-    if not args.rebuild and all_exist and min(p.stat().st_mtime for p in bin_paths) >= src_mtime:
+    stamp = target_dir / ".launch-build.stamp"
+    built_mtime = max(
+        min(p.stat().st_mtime for p in bin_paths) if all_exist else 0.0,
+        stamp.stat().st_mtime if stamp.is_file() else 0.0,
+    )
+    if not args.rebuild and all_exist and built_mtime >= src_mtime:
         tot_mib = sum(p.stat().st_size for p in bin_paths) / (1024 * 1024)
         stg.status, stg.frac, model.active_frac = "cached", 1.0, 1.0
         model.active_title = f"Cargo Workspace ({args.profile})"
@@ -73,6 +80,7 @@ def stage_build(
         panel.draw(model)
         return target_dir
 
+    t_before = time.time()
     stg.status = "active"
     model.active_title = f"Compiling Cargo ({args.profile})"
     model.active_detail = "Resolving dependency graph..."
@@ -127,15 +135,86 @@ def stage_build(
     rc = proc.wait()
     err_thr.join(timeout=2)
     if rc != 0:
+        model.spark_samples.clear()
+        model.spark_label = ""
         stg.status = "failed"
         panel.draw(model)
         raise RuntimeError("cargo build failed:\n" + "\n".join(diags))
 
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(f"{t_before}\n", encoding="utf-8")
+    os.utime(stamp, (t_before, t_before))
+    model.spark_samples.clear()
+    model.spark_label = ""
     stg.status, stg.frac, model.active_frac = "done", 1.0, 1.0
     stg.elapsed = time.monotonic() - t0
     model.active_detail = f"Built 6 {args.profile} binaries in {stg.elapsed:.1f}s"
     panel.draw(model)
     return target_dir
+
+
+def format_url_host(host: str) -> str:
+    stripped = host.strip()
+    if ":" in stripped and not stripped.startswith("["):
+        return f"[{stripped}]"
+    return stripped
+
+
+def probe_url_host(host: str) -> str:
+    stripped = host.strip()
+    if stripped in ("", "0.0.0.0"):
+        return "127.0.0.1"
+    if stripped in ("::", "[::]"):
+        return "[::1]"
+    return format_url_host(stripped)
+
+
+def check_port_available(host: str, port: int) -> None:
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
+    except socket.gaierror as exc:
+        raise RuntimeError(f"invalid --host '{host}': {exc}") from exc
+    last_err: OSError | None = None
+    for family, socktype, proto, _, sockaddr in infos:
+        s = socket.socket(family, socktype, proto)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(sockaddr)
+            return
+        except OSError as exc:
+            last_err = exc
+        finally:
+            s.close()
+    raise RuntimeError(
+        f"port {port} on {host} is already in use ({last_err}); stop the existing service or pass --port"
+    )
+
+
+def has_cli_flag(extra: list[str], flag: str) -> bool:
+    prefix = f"{flag}="
+    return any(arg == flag or arg.startswith(prefix) for arg in extra)
+
+
+def resolve_user_path(raw: str, caller_cwd: pathlib.Path, fallback_root: pathlib.Path | None = None) -> pathlib.Path:
+    p = pathlib.Path(raw).expanduser()
+    if p.is_absolute():
+        return p
+    cand_cwd = (caller_cwd / p).resolve()
+    if cand_cwd.exists() or fallback_root is None:
+        return cand_cwd
+    cand_root = (fallback_root / p).resolve()
+    return cand_root if cand_root.exists() else cand_cwd
+
+
+def stop_child(proc: subprocess.Popen[str], timeout_s: float = 15.0) -> int:
+    if proc.poll() is not None:
+        return proc.returncode
+    proc.terminate()
+    try:
+        return proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.wait(timeout=5)
 
 
 def http_ready(url: str) -> bool:
@@ -157,23 +236,51 @@ def stage_launch(
     t0 = time.monotonic()
     stg.status = "active"
     model.spark_samples.clear()
+    model.spark_label = ""
+    caller_cwd = pathlib.Path.cwd()
     port = args.port if args.port is not None else (1337 if args.serve else 1234)
-    base_url = f"http://{args.host}:{port}"
+    check_port_available(args.host, port)
+    base_url = f"http://{format_url_host(args.host)}:{port}"
+    probe_base = f"http://{probe_url_host(args.host)}:{port}"
     if args.serve:
         exe = str(target_dir / "infernix-serve")
-        cmd = [exe, args.serve, "--host", args.host, "--port", str(port), *extra]
-        probe_url = f"{base_url}/health"
+        if args.serve == "__DEFAULT__":
+            env_def = os.environ.get("INFERNIX_DEFAULT_MODEL", "").strip()
+            if env_def and env_def.lower() != "none":
+                default_art = resolve_user_path(env_def, caller_cwd, ROOT)
+            else:
+                default_art = ROOT / "models" / "Qwen3.6-27B-nvfp4.infernix"
+            if not default_art.is_file():
+                raise RuntimeError(f"Default model artifact missing: {default_art}")
+            cmd = [exe, str(default_art), "--host", args.host, "--port", str(port)]
+            if default_art.name == "Qwen3.6-27B-nvfp4.infernix":
+                for flag, val in (
+                    ("--kv-dtype", "fp8"),
+                    ("--max-context", "4096"),
+                    ("--kv-capacity", "4096"),
+                    ("--prefill-chunk", "256"),
+                ):
+                    if not has_cli_flag(extra, flag):
+                        cmd.extend([flag, val])
+            cmd.extend(extra)
+            target_lbl = f"infernix-serve ({default_art.name})"
+        else:
+            serve_art = resolve_user_path(args.serve, caller_cwd, ROOT)
+            if not serve_art.is_file():
+                raise RuntimeError(f"Model artifact not found: {serve_art}")
+            cmd = [exe, str(serve_art), "--host", args.host, "--port", str(port), *extra]
+            target_lbl = f"infernix-serve ({serve_art.name})"
+        probe_url = f"{probe_base}/health"
         routes = "/v1/chat/completions · /v1/responses · /v1/messages · /v1/decide"
-        target_lbl = f"infernix-serve ({args.serve})"
     else:
         exe = str(target_dir / "infernix-launcher")
         cmd = [exe, "--host", args.host, "--port", str(port), "--serve", str(target_dir / "infernix-serve")]
         if args.no_browser:
             cmd.append("--no-browser")
         if args.data_dir:
-            cmd.extend(["--data-dir", args.data_dir])
+            cmd.extend(["--data-dir", str(resolve_user_path(args.data_dir, caller_cwd))])
         cmd.extend(extra)
-        probe_url = f"{base_url}/launcher/api/session"
+        probe_url = f"{probe_base}/launcher/api/session"
         routes = "WebUI Dashboard · /launcher/api/* · /v1/* proxy"
         target_lbl = "infernix-launcher supervisor"
 
@@ -190,78 +297,93 @@ def stage_launch(
         bufsize=1,
     )
     logs: deque[str] = deque(maxlen=120)
-    streaming_live = threading.Event()
+    log_lock = threading.Lock()
+    streaming_live = False
 
     def pump() -> None:
         assert proc.stdout is not None
         for ln in proc.stdout:
             clean = ln.rstrip("\n")
-            if streaming_live.is_set():
-                print(clean, flush=True)
-            else:
-                logs.append(clean)
+            with log_lock:
+                if streaming_live:
+                    print(clean, flush=True)
+                else:
+                    logs.append(clean)
 
-    threading.Thread(target=pump, daemon=True).start()
+    pump_thr = threading.Thread(target=pump, daemon=True)
+    pump_thr.start()
     stop_requested = False
 
     def handle_sig(_signum: int, _frame: object) -> None:
         nonlocal stop_requested
         stop_requested = True
-        if proc.poll() is None:
-            proc.terminate()
 
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
 
-    timeout_s = 60.0 if args.serve else 30.0
-    while True:
-        if stop_requested:
-            proc.wait(timeout=5)
-            return 0
-        if proc.poll() is not None:
-            stg.status = "failed"
-            panel.draw(model)
-            raise RuntimeError(f"server exited early (code {proc.returncode}):\n" + "\n".join(logs))
-        if http_ready(probe_url):
-            break
-        elapsed = time.monotonic() - t0
-        if elapsed > timeout_s:
-            proc.terminate()
-            stg.status = "failed"
-            panel.draw(model)
-            raise RuntimeError(
-                f"timed out after {timeout_s:.0f}s waiting for {probe_url}:\n" + "\n".join(logs)
-            )
-        frac = min(0.95, 0.15 + 0.80 * (elapsed / min(timeout_s, 10.0)))
-        stg.frac, model.active_frac = frac, frac
-        model.active_detail = f"Probing {probe_url} ({elapsed * 1000:.0f} ms)..."
-        panel.draw(model)
-        time.sleep(0.12)
-
-    probe_gpu_stats(model)
-    stg.status, stg.frac, model.active_frac = "done", 1.0, 1.0
-    stg.elapsed = time.monotonic() - t0
-    model.active_title = "Service Operational"
-    model.active_detail = f"HTTP 200 OK on {probe_url}"
-    model.ready_info = {
-        "url": base_url,
-        "pid": str(proc.pid),
-        "elapsed": f"{stg.elapsed * 1000:.0f} ms",
-        "target": target_lbl,
-        "routes": routes,
-    }
-    panel.draw(model, force_log=True)
-    panel.close()
-
-    for ln in logs:
-        print(ln, flush=True)
-    streaming_live.set()
     try:
-        rc = proc.wait()
+        timeout_s = 600.0 if args.serve else 30.0
+        while True:
+            if stop_requested:
+                stop_child(proc)
+                return 0
+            if proc.poll() is not None:
+                pump_thr.join(timeout=1.5)
+                stg.status = "failed"
+                panel.draw(model)
+                with log_lock:
+                    tail = "\n".join(logs)
+                raise RuntimeError(f"server exited early (code {proc.returncode}):\n{tail}")
+            if http_ready(probe_url):
+                break
+            elapsed = time.monotonic() - t0
+            if elapsed > timeout_s:
+                stop_child(proc)
+                pump_thr.join(timeout=1.5)
+                stg.status = "failed"
+                panel.draw(model)
+                with log_lock:
+                    tail = "\n".join(logs)
+                raise RuntimeError(f"timed out after {timeout_s:.0f}s waiting for {probe_url}:\n{tail}")
+            frac = min(0.95, 0.15 + 0.80 * (elapsed / min(timeout_s, 10.0)))
+            stg.frac, model.active_frac = frac, frac
+            model.active_detail = f"Probing {probe_url} ({elapsed * 1000:.0f} ms)..."
+            panel.draw(model)
+            time.sleep(0.12)
+
+        probe_gpu_stats(model)
+        stg.status, stg.frac, model.active_frac = "done", 1.0, 1.0
+        stg.elapsed = time.monotonic() - t0
+        model.active_title = "Service Operational"
+        model.active_detail = f"HTTP 200 OK on {probe_url}"
+        model.ready_info = {
+            "url": base_url,
+            "pid": str(proc.pid),
+            "elapsed": f"{stg.elapsed * 1000:.0f} ms",
+            "target": target_lbl,
+            "routes": routes,
+        }
+        panel.draw(model, force_log=True)
+        panel.close()
+
+        with log_lock:
+            for ln in logs:
+                print(ln, flush=True)
+            logs.clear()
+            streaming_live = True
+        while proc.poll() is None:
+            if stop_requested:
+                stop_child(proc)
+                return 0
+            time.sleep(0.1)
+        pump_thr.join(timeout=1.5)
+        return 0 if stop_requested else proc.returncode
     except KeyboardInterrupt:
-        proc.terminate()
-        rc = proc.wait(timeout=5)
-    return 0 if stop_requested else rc
+        stop_child(proc)
+        return 0
+    finally:
+        if proc.poll() is None:
+            stop_child(proc)
 
 
 def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
@@ -269,7 +391,13 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
         prog="./launch.sh",
         description="Pretty Infernix launcher with live truecolor progress bars.",
     )
-    p.add_argument("--serve", metavar="MODEL", help="Launch infernix-serve MODEL instead of infernix-launcher")
+    p.add_argument(
+        "--serve",
+        nargs="?",
+        const="__DEFAULT__",
+        metavar="MODEL",
+        help="Launch infernix-serve (defaults to Qwen3.6-27B) instead of infernix-launcher",
+    )
     p.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1)")
     p.add_argument("--port", type=int, help="Bind port (default: 1234 launcher, 1337 serve)")
     p.add_argument("--profile", choices=("release", "dev"), default="release", help="Cargo profile")

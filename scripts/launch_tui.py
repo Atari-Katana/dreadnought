@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import atexit
 import os
 import re
+import shutil
 import sys
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -218,6 +219,13 @@ class DashModel:
     tick: int = 0
 
 
+def target_box_width(st: Style) -> int:
+    if not st.color:
+        return BOX_W
+    cols = shutil.get_terminal_size((BOX_W, 24)).columns
+    return max(56, min(BOX_W, cols))
+
+
 def frame_box(st: Style, title: str, rows: list[str], inner_w: int = BOX_W - 2) -> list[str]:
     if title:
         fill = max(0, inner_w - visible_len(title) - 3)
@@ -239,7 +247,9 @@ def frame_box(st: Style, title: str, rows: list[str], inner_w: int = BOX_W - 2) 
     return out
 
 
-def render_pipeline_row(st: Style, stages: list[StageState], tick: int) -> list[str]:
+def render_pipeline_row(
+    st: Style, stages: list[StageState], tick: int, box_w: int = BOX_W
+) -> list[str]:
     pills: list[str] = []
     for idx, s in enumerate(stages):
         if s.status == "done":
@@ -271,21 +281,22 @@ def render_pipeline_row(st: Style, stages: list[StageState], tick: int) -> list[
         for s in stages
     )
     overall = done_weight / max(1, len(stages))
-    bar = render_gradient_bar(st, overall, BOX_W - 22, PAL_CYBER, phase=tick * 0.06)
+    bar = render_gradient_bar(st, overall, max(12, box_w - 22), PAL_CYBER, phase=tick * 0.06)
     line1 = " ".join(pills)
     line2 = f"{st.fg(MUTED_RGB, 'OVERALL')}  {bar}  {st.fg(TEXT_RGB, f'{overall * 100:5.1f}%', bold=True)}"
     return [line1, line2]
 
 
-def render_dashboard(st: Style, m: DashModel) -> list[str]:
-    content_w = BOX_W - 4
+def render_dashboard(st: Style, m: DashModel, box_w: int = BOX_W) -> list[str]:
+    inner_w = box_w - 2
+    content_w = box_w - 4
     banner = [
         st.gradient("█▀▄ █▀█ █▀▀ ▄▀█ █▀▄ █▄ █ █▀█ █ █ █▀▀ █ █ ▀█▀", PAL_CYBER, bold=True),
         st.gradient("█▄▀ █▀▄ ██▄ █▀█ █▄▀ █ ▀█ █▄█ ▀▄█ █▄█ █▀█  █ ", PAL_EMERALD, bold=True)
         + "  "
         + st.fg(MUTED_RGB, f"Infernix Rust v{m.version} · {m.mode_label} · {m.profile}"),
     ]
-    lines = frame_box(st, "", banner)
+    lines = frame_box(st, "", banner, inner_w=inner_w)
 
     hw = m.hw
     vram_g = render_gauge_bar(st, hw.vram_used_mib, hw.vram_total_mib, 16)
@@ -307,25 +318,27 @@ def render_dashboard(st: Style, m: DashModel) -> list[str]:
         f"{st.fg(MUTED_RGB, 'VRAM     ')}  {vram_g} {st.fg(TEXT_RGB, vram_txt)}  {st.fg(MUTED_RGB, gpu_stats)}",
         f"{st.fg(MUTED_RGB, 'Host RAM ')}  {ram_g} {st.fg(TEXT_RGB, f'{hw.ram_used_gib:.1f}/{hw.ram_total_gib:.1f}G')}  {st.fg(MUTED_RGB, f'{hw.cpu_cores}t')}  Disk {disk_g} {st.fg(TEXT_RGB, f'{hw.disk_used_gib:.0f}/{hw.disk_total_gib:.0f}G')}",
     ]
-    lines.extend(frame_box(st, "SYSTEM & CUDA", hw_rows))
+    lines.extend(frame_box(st, "SYSTEM & CUDA", hw_rows, inner_w=inner_w))
 
-    sub_w = max(16, content_w - len(m.active_title) - 12)
+    sub_w = max(10, content_w - len(m.active_title) - 12)
     sub_bar = render_gradient_bar(st, m.active_frac, sub_w, PAL_EMERALD, phase=m.tick * 0.08)
-    pipe_rows = render_pipeline_row(st, m.stages, m.tick)
+    pipe_rows = render_pipeline_row(st, m.stages, m.tick, box_w=box_w)
     sp = SPINNERS[m.tick % len(SPINNERS)] if m.active_frac < 1.0 else "✔"
     pipe_rows.append(
         f"{st.fg(ACCENT_RGB, sp)} {st.fg(TEXT_RGB, m.active_title, bold=True)}  {sub_bar} {st.fg(TEXT_RGB, f'{m.active_frac * 100:5.1f}%')}"
     )
     detail_line = st.fg(MUTED_RGB, m.active_detail or "standing by")
     if m.spark_samples:
-        spark = render_sparkline(st, m.spark_samples, 22)
-        detail_line = f"{trunc_vis(detail_line, 52)}  {st.fg(MUTED_RGB, m.spark_label)} {spark}"
+        spark_w = min(22, max(8, content_w - 40))
+        spark = render_sparkline(st, m.spark_samples, spark_w)
+        detail_w = max(16, content_w - spark_w - len(m.spark_label) - 4)
+        detail_line = f"{trunc_vis(detail_line, detail_w)}  {st.fg(MUTED_RGB, m.spark_label)} {spark}"
     pipe_rows.append(detail_line)
     if m.bins:
         row_a = "  ".join(render_bin_pill(st, b) for b in m.bins[:3])
         row_b = "  ".join(render_bin_pill(st, b) for b in m.bins[3:])
         pipe_rows.extend([row_a, row_b])
-    lines.extend(frame_box(st, "PIPELINE", pipe_rows))
+    lines.extend(frame_box(st, "PIPELINE", pipe_rows, inner_w=inner_w))
 
     if m.ready_info:
         r = m.ready_info
@@ -336,7 +349,7 @@ def render_dashboard(st: Style, m: DashModel) -> list[str]:
             f"{st.fg(MUTED_RGB, 'Routes ')}  {st.fg(TEXT_RGB, r['routes'])}",
             st.fg(MUTED_RGB, "Streaming live server output below — press Ctrl+C to shut down cleanly."),
         ]
-        lines.extend(frame_box(st, "LIVE ENDPOINT", ready_rows))
+        lines.extend(frame_box(st, "LIVE ENDPOINT", ready_rows, inner_w=inner_w))
     return lines
 
 
@@ -365,7 +378,7 @@ class LivePanel:
 
     def draw(self, model: DashModel, force_log: bool = False) -> None:
         model.tick += 1
-        frame = render_dashboard(self.st, model)
+        frame = render_dashboard(self.st, model, box_w=target_box_width(self.st))
         if not self.st.color:
             if force_log:
                 print("\n".join(frame), flush=True)

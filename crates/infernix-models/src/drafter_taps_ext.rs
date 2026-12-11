@@ -93,8 +93,8 @@ pub fn inkling2_forward_with_taps(
         [st.past_len, t, h, voc],
         c.rms_norm_eps,
     )?;
-    let ([cur, prev, norm, ao, mo, xa, xm], bl) = (r.ths()?, r.b(cap * t * h)?);
-    r.emb(&m.weights.token_embedding, toks, &cur)?;
+    let ([mut cur, prev, norm, ao, mo, xa, xm], bl) = (r.ths()?, r.b(cap * t * h)?);
+    r.emb(&m.weights.token_embedding, toks, &mut cur)?;
     r.sc(&cur, &bl, 1, t * h, cap * t * h, 0)?;
     let (mut nb, mut tp) = (
         1usize,
@@ -329,8 +329,8 @@ pub fn qwen4_forward_with_taps(
         [st.past_len, t, h, v],
         m.config.rms_norm_eps,
     )?;
-    let ([xi, yo, h0, mb], sts, inj) = (r.ths()?, r.b(t * s * h)?, r.ex.alloc_f32(t * s)?);
-    r.emb(&m.weights.token_embedding, toks, &h0)?;
+    let ([xi, yo, mut h0, mb], sts, inj) = (r.ths()?, r.b(t * s * h)?, r.ex.alloc_f32(t * s)?);
+    r.emb(&m.weights.token_embedding, toks, &mut h0)?;
     init_streams_bf16(
         r.ex.cache,
         ctx,

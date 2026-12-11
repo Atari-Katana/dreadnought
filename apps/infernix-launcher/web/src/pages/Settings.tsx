@@ -9,6 +9,10 @@ export function SettingsPage({ state, onRefresh }: { state: LauncherState; onRef
   const [idleMin, setIdleMin] = useState(String(s.idle_unload_min ?? 0));
   const [pinLoaded, setPinLoaded] = useState(Boolean(s.pin_loaded));
   const [watchdog, setWatchdog] = useState(Boolean(s.watchdog));
+  const [defaultModel, setDefaultModel] = useState(
+    typeof s.default_model === "string" ? s.default_model : "",
+  );
+  const [autoload, setAutoload] = useState(Boolean(s.autoload));
   const [hfToken, setHfToken] = useState("");
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
@@ -19,6 +23,8 @@ export function SettingsPage({ state, onRefresh }: { state: LauncherState; onRef
       idle_unload_min: Number(idleMin) || 0,
       pin_loaded: pinLoaded,
       watchdog,
+      default_model: defaultModel.trim() ? defaultModel.trim() : null,
+      autoload,
     };
     if (hfToken.trim()) patch.hf_token = hfToken.trim();
     await api.saveSettings(patch);
@@ -35,6 +41,18 @@ export function SettingsPage({ state, onRefresh }: { state: LauncherState; onRef
         <label>Idle Unload Minutes (0 = never) <input style={{ width: "100%" }} value={idleMin} onChange={(e) => setIdleMin(e.target.value)} /></label>
         <label className="row"><input type="checkbox" checked={pinLoaded} onChange={(e) => setPinLoaded(e.target.checked)} /> Pin all requests to loaded model</label>
         <label className="row"><input type="checkbox" checked={watchdog} onChange={(e) => setWatchdog(e.target.checked)} /> Enable process watchdog</label>
+        <label>
+          Default Model
+          <select style={{ width: "100%" }} value={defaultModel} onChange={(e) => setDefaultModel(e.target.value)}>
+            <option value="">(None)</option>
+            {state.library.configs.map((c) => {
+              const label = c.alias ? `${c.alias} (${c.name})` : c.name;
+              const val = c.alias || c.id;
+              return <option key={c.id} value={val}>{label}</option>;
+            })}
+          </select>
+        </label>
+        <label className="row"><input type="checkbox" checked={autoload} onChange={(e) => setAutoload(e.target.checked)} /> Auto-load default model on startup</label>
         <label>
           Hugging Face Token ({s.hf_token_set ? "configured" : "unset"})
           <input style={{ width: "100%" }} type="password" placeholder="Leave blank to keep existing" value={hfToken} onChange={(e) => setHfToken(e.target.value)} />

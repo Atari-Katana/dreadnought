@@ -5,6 +5,7 @@ pub mod ablation_updates;
 pub mod args;
 pub mod artifact_scan;
 pub mod auth;
+pub mod default_seed;
 mod download_worker;
 pub mod downloads;
 pub mod error;

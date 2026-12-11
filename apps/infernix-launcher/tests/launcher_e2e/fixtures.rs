@@ -17,6 +17,7 @@ pub fn unique_tmp(tag: &str) -> PathBuf {
     dir
 }
 
+#[allow(dead_code)]
 pub fn find_infernix_serve_bin() -> Option<PathBuf> {
     let exe_name = format!("infernix-serve{}", env::consts::EXE_SUFFIX);
     if let Ok(exe) = env::current_exe()

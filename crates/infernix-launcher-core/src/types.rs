@@ -104,7 +104,7 @@ impl Default for Settings {
             download_dir: String::new(),
             child_port: 0,
             drain_timeout_s: 30,
-            load_timeout_s: 180,
+            load_timeout_s: 600,
             stop_timeout_s: 15,
             idle_unload_min: 0,
             model_routes: Vec::new(),

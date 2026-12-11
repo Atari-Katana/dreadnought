@@ -258,8 +258,7 @@ pub struct BoundHttpServer {
 
 impl BoundHttpServer {
     pub async fn bind(ctx: Arc<ServingContext>) -> std::io::Result<Self> {
-        let addr = format!("{}:{}", ctx.options.host, ctx.options.port);
-        let listener = TcpListener::bind(&addr).await?;
+        let listener = TcpListener::bind((ctx.options.host.as_str(), ctx.options.port)).await?;
         let local_addr = listener.local_addr()?;
         let app = build_router(ctx);
         Ok(Self {

@@ -16,6 +16,13 @@ pub struct CatalogEntry {
 pub fn builtin_catalog() -> Vec<CatalogEntry> {
     vec![
         CatalogEntry {
+            id: "qwen3.6-27b",
+            title: "Qwen 3.6 27B",
+            repo: "Qwen/Qwen3.6-27B",
+            family: "qwen3.6-27b",
+            summary: "Default 27B hybrid Gated DeltaNet + attention model (.infernix v3 NVFP4)",
+        },
+        CatalogEntry {
             id: "qwen3.5-9b",
             title: "Qwen 3.5 9B",
             repo: "Wallawalla47/Qwen3.5-9B-Infernix",

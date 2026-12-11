@@ -393,6 +393,78 @@ fn qwen3_5_fused_linear_swiglu_linear_add_and_scratch_match_fp64_oracle() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn qwen3_5_host_embeddings_and_forward_last_match_device_forward() {
+    let dir = unique_tmp("host_emb");
+    let ctx = CudaContext::new(0).unwrap();
+    let stream = CudaStream::new(&ctx).unwrap();
+    let (tb, cfg) = build_q35_fused(8, 4, 2, 16);
+    let path = dir.join("q35_host.infernix");
+    tb.write(&path, cfg);
+
+    let rd = infernix_artifact::reader::ArtifactReader::open(&path).unwrap();
+    let tight_vram = rd
+        .directory()
+        .objects
+        .iter()
+        .filter_map(|o| o.as_tensor())
+        .map(|t| t.bytes)
+        .sum::<u64>();
+    let pl_auto = infernix_models::weight_placement::plan_text_weight_placement(
+        rd.directory(),
+        tight_vram,
+        false,
+        false,
+    );
+    assert!(pl_auto.host_embedding);
+    assert_eq!(
+        pl_auto.embed_object_id.as_deref(),
+        Some("text/token_embedding")
+    );
+    assert!(pl_auto.host_bytes > 0);
+
+    let dev_m = Qwen3_5Model::load(&ctx, &path, &LoadOptions::default()).unwrap();
+    let host_opts = LoadOptions {
+        embedding_host: true,
+        ..LoadOptions::default()
+    };
+    let host_m = Qwen3_5Model::load(&ctx, &path, &host_opts).unwrap();
+    assert!(matches!(
+        host_m.weights.token_embedding.backing,
+        infernix_models::weights_loader::DeviceWeightBacking::HostBf16 { .. }
+    ));
+
+    let toks = [1, 5, 12, 9, 4];
+    let vocab = dev_m.config.text.vocab_size as usize;
+    let mut s_dev = dev_m.new_state(&ctx, 64).unwrap();
+    let mut s_host = host_m.new_state(&ctx, 64).unwrap();
+    let mut s_last = host_m.new_state(&ctx, 64).unwrap();
+
+    let l_dev = dev_m
+        .forward(&ctx, &stream, &mut s_dev, &toks, None, false)
+        .unwrap();
+    let l_host = host_m
+        .forward(&ctx, &stream, &mut s_host, &toks, None, false)
+        .unwrap();
+    let l_last = host_m
+        .forward_last(&ctx, &stream, &mut s_last, &toks, None, false)
+        .unwrap();
+
+    assert_eq!(l_host, l_dev);
+    assert_eq!(l_last.len(), vocab);
+    assert_eq!(l_last, l_dev[l_dev.len() - vocab..]);
+
+    let d_dev = dev_m
+        .forward(&ctx, &stream, &mut s_dev, &[7], None, false)
+        .unwrap();
+    let d_last = host_m
+        .forward_last(&ctx, &stream, &mut s_last, &[7], None, false)
+        .unwrap();
+    assert_eq!(d_last, d_dev);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn scratch_ptrs(st: &infernix_models::qwen3_5_forward::Qwen3_5State) -> [u64; 4] {
     [
         st.scratch.hidden_bf16.as_device_ptr(),

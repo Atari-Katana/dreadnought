@@ -4,7 +4,6 @@
 use infernix_core::cuda::{CudaContext, CudaStream, DeviceBuffer};
 use infernix_ops::KernelCache;
 use infernix_ops::adapters::{direction_cut_bf16, tanh_softcap_f32};
-use infernix_ops::elementwise::embed_gather_bf16;
 use infernix_ops::norm_rope::RmsEpilogue;
 use infernix_ops::stream_mix::{block_residual_mix_bf16, broadcast_streams_bf16, gated_blend_bf16};
 
@@ -21,6 +20,7 @@ use crate::moe_dispatch::{
 use crate::qwen3_5_config::{AttentionConfig, FfnConfig};
 use crate::qwen3_5_forward::{Qwen3_5Model, Qwen3_5State};
 use crate::qwen3_5_weights::{FfnWeights, MixerWeights};
+use crate::weight_placement::gather_embeddings_bf16;
 use crate::weights_loader::DeviceWeight;
 
 pub struct TargetTapOutput {
@@ -99,12 +99,24 @@ impl<'a> TapRun<'a> {
         self.sc(s, d, 1, self.t * self.h, self.t * self.h, 0)
     }
 
-    pub(crate) fn emb(&self, w: &DeviceWeight, tk: &[i32], o: &DeviceBuffer) -> ModelResult<()> {
-        let (x, p, td) = (self.ex, w.direct_ptr()?, self.ex.upload_i32(tk)?);
-        let (dp, op) = (td.as_device_ptr(), o.as_device_ptr());
-        Ok(embed_gather_bf16(
-            x.cache, x.ctx, x.stream, p, dp, op, self.t, self.h, self.v,
-        )?)
+    pub(crate) fn emb(
+        &self,
+        w: &DeviceWeight,
+        tk: &[i32],
+        o: &mut DeviceBuffer,
+    ) -> ModelResult<()> {
+        let mut tok_buf = DeviceBuffer::alloc(self.ex.ctx, tk.len() * 4)?;
+        gather_embeddings_bf16(
+            self.ex.cache,
+            self.ex.ctx,
+            self.ex.stream,
+            w,
+            tk,
+            &mut tok_buf,
+            o,
+            self.h,
+            self.v,
+        )
     }
 
     pub(crate) fn rms(
@@ -281,8 +293,8 @@ pub fn qwen3_5_forward_with_taps(
         [st.past_len, t, h, v],
         c.rms_norm_eps,
     )?;
-    let [hid, norm, out] = r.ths()?;
-    r.emb(&m.weights.token_embedding, toks, &hid)?;
+    let [mut hid, norm, out] = r.ths()?;
+    r.emb(&m.weights.token_embedding, toks, &mut hid)?;
     let mut tp = (!taps.is_empty())
         .then(|| r.b(t * taps.len() * h))
         .transpose()?;

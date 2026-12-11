@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use infernix_core::kv_format::KvCacheStorage;
 use infernix_product::cli_options::parse_cli_options;
 use infernix_product::config_file::{describe_config, redact_option_values};
+use infernix_product::default_model::{DEFAULT_MODEL_FILENAME, resolve_default_model_path_with};
 use infernix_product::logging::{
     colourize, format_pretty_bytes, format_pretty_duration, format_pretty_percent,
     format_pretty_rate,
@@ -119,4 +120,65 @@ fn pretty_formatters_and_ansi_colors() {
     assert_eq!(format_pretty_percent(0.875), "87.5%");
     assert_eq!(colourize("ok", "status", false), "ok");
     assert!(colourize("ok", "status", true).starts_with("\x1b[38;5;"));
+}
+
+#[test]
+fn default_model_resolution_precedence_and_omitted_arg_fallback() {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("infernix_def_{ns}"));
+    let cwd = dir.join("ws");
+    let exe_parent = dir.join("binroot");
+    let home = dir.join("home");
+    fs::create_dir_all(cwd.join("models")).unwrap();
+    fs::create_dir_all(exe_parent.join("target/release")).unwrap();
+    fs::create_dir_all(exe_parent.join("models")).unwrap();
+    fs::create_dir_all(home.join(".infernix-launcher/models")).unwrap();
+
+    let cwd_model = cwd.join("models").join(DEFAULT_MODEL_FILENAME);
+    let exe_model = exe_parent.join("models").join(DEFAULT_MODEL_FILENAME);
+    let home_model = home
+        .join(".infernix-launcher/models")
+        .join(DEFAULT_MODEL_FILENAME);
+    let exe_bin = exe_parent.join("target/release/infernix");
+    fs::write(&home_model, b"home").unwrap();
+
+    // Disable with "none" or empty env override.
+    assert_eq!(
+        resolve_default_model_path_with(Some("none"), Some(&cwd), Some(&exe_bin), Some(&home)),
+        None
+    );
+    assert_eq!(
+        resolve_default_model_path_with(Some("  "), Some(&cwd), Some(&exe_bin), Some(&home)),
+        None
+    );
+    // Explicit env path wins.
+    assert_eq!(
+        resolve_default_model_path_with(
+            Some("/tmp/custom.infernix"),
+            Some(&cwd),
+            Some(&exe_bin),
+            Some(&home)
+        ),
+        Some("/tmp/custom.infernix".into())
+    );
+    // Fallback chain: home -> exe ancestor -> cwd.
+    assert_eq!(
+        resolve_default_model_path_with(None, Some(&cwd), Some(&exe_bin), Some(&home)),
+        Some(home_model)
+    );
+    fs::write(&exe_model, b"exe").unwrap();
+    assert_eq!(
+        resolve_default_model_path_with(None, Some(&cwd), Some(&exe_bin), Some(&home)),
+        Some(exe_model)
+    );
+    fs::write(&cwd_model, b"cwd").unwrap();
+    assert_eq!(
+        resolve_default_model_path_with(None, Some(&cwd), Some(&exe_bin), Some(&home)),
+        Some(cwd_model)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
