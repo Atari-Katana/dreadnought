@@ -4,13 +4,17 @@
 use std::ffi::c_void;
 
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
+use infernix_core::tuning::active_tuning;
 
 use crate::error::{OpsError, OpsResult};
 use crate::kernel_cache::{KernelCache, grid_1d};
 
 const KERNEL_SRC: &str = include_str!("../kernels/adapters.cu");
 const MOD_NAME: &str = "adapters.cu";
-const BLOCK: u32 = 256;
+
+fn block() -> u32 {
+    active_tuning().ops.adapters_block_threads
+}
 
 /// Subtracts `alpha * dot(x[t], u) * u` in-place per token row (`x` BF16 `[tokens, hidden]`, `u` FP32 `[hidden]`).
 #[allow(clippy::too_many_arguments)]
@@ -46,7 +50,7 @@ pub fn direction_cut_bf16(
         (&mut a_val as *mut f32).cast(),
     ];
     // SAFETY: Valid `[tokens, hidden]` BF16 and `[hidden]` FP32 buffers.
-    unsafe { func.launch([t_u32, 1, 1], [BLOCK, 1, 1], 0, stream, &mut params) }?;
+    unsafe { func.launch([t_u32, 1, 1], [block(), 1, 1], 0, stream, &mut params) }?;
     Ok(())
 }
 
@@ -95,8 +99,8 @@ pub fn lora_add_bf16(
     // SAFETY: Valid BF16 `[tokens, rank]`, `[out_dim, rank]`, and `[tokens, out_dim]` buffers.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -135,8 +139,8 @@ pub fn tanh_softcap_bf16(
     // SAFETY: Valid `n`-element BF16 buffers on device.
     unsafe {
         func.launch(
-            [grid_1d(n, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(n, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -175,8 +179,8 @@ pub fn tanh_softcap_f32(
     // SAFETY: Valid `n`-element FP32 buffers on device.
     unsafe {
         func.launch(
-            [grid_1d(n, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(n, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -226,8 +230,8 @@ pub fn slice_2d_bf16(
     // SAFETY: Valid `[rows, src_cols]` and `[rows, dst_cols]` BF16 buffers.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -277,8 +281,8 @@ pub fn scatter_2d_bf16(
     // SAFETY: Valid `[rows, src_cols]` and `[rows, dst_cols]` BF16 buffers.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -337,8 +341,8 @@ pub fn repeat_heads_scale_bf16(
     // SAFETY: Valid grouped-head BF16 buffers on device.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,

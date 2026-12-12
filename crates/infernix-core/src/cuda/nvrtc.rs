@@ -1,10 +1,12 @@
 //! NVRTC (`libnvrtc.so`) runtime compiler, PTX module loader, and kernel launcher.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 
 use libloading::Library;
+use parking_lot::RwLock;
 
 use super::device::CudaContext;
 use super::driver::CudaDriver;
@@ -169,43 +171,88 @@ pub fn compile_to_ptx(source: &str, name: &str, options: &[&str]) -> CoreResult<
     Ok(ptx)
 }
 
-/// Loaded CUDA device module (`CUmodule`).
+#[derive(Clone, Copy)]
+struct CachedFunc(CUfunction);
+unsafe impl Send for CachedFunc {}
+unsafe impl Sync for CachedFunc {}
+
+/// Loaded CUDA device module (`CUmodule`) with lock-protected cached kernel handles.
 pub struct CudaModule {
     raw: CUmodule,
+    functions: RwLock<HashMap<Box<str>, CachedFunc>>,
 }
 
 unsafe impl Send for CudaModule {}
 unsafe impl Sync for CudaModule {}
 
 impl CudaModule {
-    /// Loads PTX or cubin bytes into `ctx`.
+    /// Loads PTX or cubin bytes into `ctx` using active core JIT tunables.
     pub fn from_image(ctx: &CudaContext, image: &[u8]) -> CoreResult<Self> {
+        let core = &crate::tuning::active_tuning().core;
+        Self::from_image_with_jit(ctx, image, core.nvrtc_opt_level, core.nvrtc_max_registers)
+    }
+
+    /// Loads PTX or cubin bytes into `ctx` with explicit CUDA JIT optimization level and register cap.
+    pub fn from_image_with_jit(
+        ctx: &CudaContext,
+        image: &[u8],
+        opt_level: u32,
+        max_registers: u32,
+    ) -> CoreResult<Self> {
         ctx.make_current()?;
         if image.is_empty() {
             return Err(CoreError::InvalidArgument("empty CUDA module image".into()));
         }
         let drv = CudaDriver::global()?;
+        let mut opts: Vec<std::ffi::c_int> = Vec::with_capacity(2);
+        let mut vals: Vec<*mut c_void> = Vec::with_capacity(2);
+        if opt_level != 4 {
+            opts.push(CU_JIT_OPTIMIZATION_LEVEL);
+            vals.push((opt_level.min(4) as usize) as *mut c_void);
+        }
+        if max_registers != 0 {
+            opts.push(CU_JIT_MAX_REGISTERS);
+            vals.push((max_registers as usize) as *mut c_void);
+        }
         let mut raw: CUmodule = ptr::null_mut();
         let rc = unsafe {
             (drv.cu_module_load_data_ex)(
                 &mut raw,
                 image.as_ptr().cast::<c_void>(),
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
+                opts.len() as std::ffi::c_uint,
+                if opts.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    opts.as_mut_ptr()
+                },
+                if vals.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    vals.as_mut_ptr()
+                },
             )
         };
         drv.check(rc, "cuModuleLoadDataEx")?;
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            functions: RwLock::new(HashMap::new()),
+        })
     }
 
-    /// Resolves a `__global__` kernel symbol by name.
+    /// Resolves a `__global__` kernel symbol by name (cached after first lookup with zero allocations).
     pub fn function(&self, name: &str) -> CoreResult<CudaFunction<'_>> {
+        if let Some(&cf) = self.functions.read().get(name) {
+            return Ok(CudaFunction {
+                _module: self,
+                raw: cf.0,
+            });
+        }
         let c_name = CString::new(name).map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
         let drv = CudaDriver::global()?;
         let mut func: CUfunction = ptr::null_mut();
         let rc = unsafe { (drv.cu_module_get_function)(&mut func, self.raw, c_name.as_ptr()) };
         drv.check(rc, "cuModuleGetFunction")?;
+        self.functions.write().insert(name.into(), CachedFunc(func));
         Ok(CudaFunction {
             _module: self,
             raw: func,

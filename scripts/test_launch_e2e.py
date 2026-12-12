@@ -172,6 +172,43 @@ def test_missing_serve_model_fails_fast() -> None:
     assert "not found" in out.lower()
 
 
+def test_launch_tuning_profile_formats() -> None:
+    if str(ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(ROOT / "scripts"))
+    import launch_tuning
+
+    prev = os.environ.get("INFERNIX_TUNING_PROFILE")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = pathlib.Path(tmp)
+            # 1. "none" must disable loading even if home has a file.
+            os.environ["INFERNIX_TUNING_PROFILE"] = "none"
+            assert launch_tuning._resolve_profile_path() is None
+            cfg_none = launch_tuning.load_scripts_tuning()
+            assert cfg_none.tui_max_box_width == 96
+
+            # 2. JSON profile loads overrides.
+            jp = td / "tuning.json"
+            jp.write_text('{"config":{"scripts":{"tui_max_box_width":72,"probe_timeout_secs":19}}}', encoding="utf-8")
+            os.environ["INFERNIX_TUNING_PROFILE"] = str(jp)
+            cfg_json = launch_tuning.load_scripts_tuning()
+            assert cfg_json.tui_max_box_width == 72
+            assert cfg_json.probe_timeout_secs == 19
+
+            # 3. TOML profile loads overrides via tomllib.
+            tp = td / "tuning.toml"
+            tp.write_text("[config.scripts]\ntui_max_box_width = 84\nprobe_timeout_secs = 27\n", encoding="utf-8")
+            os.environ["INFERNIX_TUNING_PROFILE"] = str(tp)
+            cfg_toml = launch_tuning.load_scripts_tuning()
+            assert cfg_toml.tui_max_box_width == 84
+            assert cfg_toml.probe_timeout_secs == 27
+    finally:
+        if prev is None:
+            os.environ.pop("INFERNIX_TUNING_PROFILE", None)
+        else:
+            os.environ["INFERNIX_TUNING_PROFILE"] = prev
+
+
 def main() -> int:
     tests = [
         ("help", test_help),
@@ -180,6 +217,7 @@ def main() -> int:
         ("busy_port_fails_fast", test_busy_port_fails_fast),
         ("hosts_relative_cwd_and_clean_shutdown", test_hosts_relative_cwd_and_clean_shutdown),
         ("missing_serve_model_fails_fast", test_missing_serve_model_fails_fast),
+        ("launch_tuning_profile_formats", test_launch_tuning_profile_formats),
     ]
     for name, fn in tests:
         t0 = time.monotonic()

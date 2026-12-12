@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use infernix_core::kv_format::KvCacheStorage;
+use infernix_core::tuning::active_tuning;
 use infernix_runtime::fast_paths::FastPath;
 use infernix_runtime::types::{
     EngineOptions, KvCapacityPolicy, LogitsDtype, SamplingOverrides, SpeculativeOptions,
@@ -55,6 +56,20 @@ pub struct CliOptions {
 
 impl Default for CliOptions {
     fn default() -> Self {
+        let t = active_tuning();
+        let kv_cache = KvCacheStorage::parse_cli_name(&t.runtime.default_kv_format)
+            .unwrap_or(KvCacheStorage::BFloat16);
+        let logits_dtype = if t.runtime.default_logits_dtype.eq_ignore_ascii_case("bf16") {
+            LogitsDtype::Bf16
+        } else {
+            LogitsDtype::Fp32
+        };
+        let fast_paths = t
+            .runtime
+            .fast_paths
+            .iter()
+            .filter_map(|s| FastPath::parse(s))
+            .collect();
         Self {
             help_requested: false,
             artifact_path: PathBuf::new(),
@@ -68,17 +83,17 @@ impl Default for CliOptions {
             regex: None,
             choices: Vec::new(),
             json_object: false,
-            max_new: 128,
-            max_context: 2048,
+            max_new: t.product.cli_default_max_new,
+            max_context: t.product.cli_default_max_context,
             max_context_auto: false,
-            kv_capacity: KvCapacityPolicy::explicit_capacity(2048),
-            kv_cache: KvCacheStorage::BFloat16,
-            logits_dtype: LogitsDtype::Fp32,
-            prefill_chunk: 512,
+            kv_capacity: KvCapacityPolicy::explicit_capacity(t.product.cli_default_kv_capacity),
+            kv_cache,
+            logits_dtype,
+            prefill_chunk: t.runtime.prefill_chunk_size as u32,
             device: 0,
             speculative: SpeculativeOptions::default(),
             fast_paths_enabled: true,
-            fast_paths: Vec::new(),
+            fast_paths,
             fast_path_exclusions: Vec::new(),
             reproducible: false,
             sampling: SamplingOverrides::default(),
@@ -308,6 +323,11 @@ const CLI_SCHEMA: &[ConfigOption] = &[
         takes_value: true,
         repeatable: false,
     },
+    ConfigOption {
+        name: "--tuning-profile",
+        takes_value: true,
+        repeatable: false,
+    },
 ];
 
 pub fn find_cli_option(name: &str) -> Option<&'static ConfigOption> {
@@ -315,6 +335,12 @@ pub fn find_cli_option(name: &str) -> Option<&'static ConfigOption> {
 }
 
 pub fn parse_cli_options(raw_args: &[String]) -> ProductResult<CliOptions> {
+    if !raw_args
+        .iter()
+        .any(|a| a == "--help" || a == "-h" || a == "--version")
+    {
+        crate::default_model::init_tuning_from_args(raw_args)?;
+    }
     let prog = ConfigProgram {
         table: "cli",
         other_table: "serve",
@@ -441,6 +467,9 @@ pub fn parse_cli_options(raw_args: &[String]) -> ProductResult<CliOptions> {
             "--raw-output" => out.raw_output = true,
             "--print-token-ids" => out.print_token_ids = true,
             "--log-colours" => out.log_colours = Some(parse_toggle_bool(&next(&mut i, a)?, a)?),
+            "--tuning-profile" => {
+                let _ = next(&mut i, a)?;
+            }
             other => {
                 return Err(ProductError::InvalidArgument(format!(
                     "unknown CLI option '{other}'"
@@ -463,20 +492,4 @@ pub fn parse_cli_options(raw_args: &[String]) -> ProductResult<CliOptions> {
     Ok(out)
 }
 
-pub fn cli_usage_text(argv0: &str) -> String {
-    format!(
-        "usage: {argv0} [<model.infernix>] [options]\n\
-         default model: {} (or set {})\n\
-         options: --config FILE, --prompt TEXT, --messages JSON, --max-new N,\n\
-         --max-context N|auto, --kv-capacity N|auto, --kv-dtype DTYPE, --logits-dtype fp32|bf16,\n\
-         --prefill-chunk N, --device N, --spec NAME|auto, --draft-tokens N|auto,\n\
-         --ngram-draft-tokens N, --lora DIR, --ablate FILE, --dynamic-ablation on|off,\n\
-         --grammar FILE, --json-schema FILE, --regex PAT, --choice STR, --json-object,\n\
-         --temperature F, --top-k N, --top-p F, --min-p F, --presence-penalty F,\n\
-         --frequency-penalty F, --seed N, --greedy,\n\
-         --stop-token-id N, --stop-string S, --fast-path NAME, --no-fast-path NAME,\n\
-         --reproducible, --raw-output, --print-token-ids, --log-colours on|off, --help",
-        crate::default_model::DEFAULT_MODEL_FILENAME,
-        crate::default_model::DEFAULT_MODEL_ENV,
-    )
-}
+pub use crate::default_model::cli_usage_text;

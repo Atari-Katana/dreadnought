@@ -25,10 +25,14 @@ impl Default for TelemetryCollector {
 
 impl TelemetryCollector {
     pub fn new() -> Self {
+        let cap = infernix_core::tuning::active_tuning()
+            .launcher
+            .telemetry_history_cap
+            .max(1);
         Self {
             prev_cpu_total: 0,
             prev_cpu_idle: 0,
-            history: VecDeque::with_capacity(300),
+            history: VecDeque::with_capacity(cap),
         }
     }
 
@@ -50,7 +54,11 @@ impl TelemetryCollector {
             gpu_util_percent: gpu_util,
             gpu_temp_c: gpu_temp,
         };
-        if self.history.len() >= 300 {
+        let cap = infernix_core::tuning::active_tuning()
+            .launcher
+            .telemetry_history_cap
+            .max(1);
+        while self.history.len() >= cap {
             self.history.pop_front();
         }
         self.history.push_back(sample.clone());

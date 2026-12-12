@@ -25,10 +25,11 @@ pub struct RemoteFetchConfig {
 
 impl Default for RemoteFetchConfig {
     fn default() -> Self {
+        let m = &infernix_core::tuning::active_tuning().media;
         Self {
-            timeout: Duration::from_secs(30),
-            max_bytes: 64 * 1024 * 1024,
-            max_redirects: 5,
+            timeout: Duration::from_secs(m.remote_timeout_secs),
+            max_bytes: m.remote_max_bytes,
+            max_redirects: m.remote_max_redirects,
             allow_private_ips: false,
         }
     }
@@ -93,7 +94,10 @@ impl Drop for InflightGuard {
 
 impl RemoteMediaCache {
     pub fn new(config: RemoteFetchConfig) -> Self {
-        Self::with_max_cache_bytes(config, 256 * 1024 * 1024)
+        let cap = infernix_core::tuning::active_tuning()
+            .media
+            .remote_cache_max_bytes;
+        Self::with_max_cache_bytes(config, cap)
     }
 
     pub fn with_max_cache_bytes(config: RemoteFetchConfig, max_cache_bytes: usize) -> Self {

@@ -2,7 +2,6 @@
 
 use std::path::Path;
 
-use half::bf16;
 use infernix_artifact::peft_lora::PeftLoraAdapter;
 use infernix_artifact::reader::ArtifactReader;
 use infernix_core::cuda::{CudaContext, CudaDriver, CudaStream, DeviceBuffer};
@@ -10,13 +9,13 @@ use infernix_core::kv_format::KvCacheStorage;
 use infernix_ops::KernelCache;
 use infernix_ops::adapters::tanh_softcap_f32;
 use infernix_ops::elementwise::embed_gather_bf16;
-use infernix_ops::norm_rope::RmsEpilogue;
-use infernix_ops::stream_mix::{block_residual_mix_bf16, gated_blend_bf16};
+use infernix_ops::norm_rope::{RmsEpilogue, rmsnorm_bf16};
+use infernix_ops::stream_mix::block_residual_mix_bf16;
 
 use crate::error::{ModelError, ModelResult};
 use crate::gpu_exec::GpuExec;
 use crate::inkling2_config::{AttentionKind, Inkling2Config, parse_inkling2_config};
-use crate::inkling2_weights::{Inkling2Weights, MessageGateWeights, bind_inkling2_weights};
+use crate::inkling2_weights::{Inkling2Weights, apply_message_gate, bind_inkling2_weights};
 use crate::kv_state::PagedKvLayer;
 use crate::load_options::LoadOptions;
 use crate::moe_dispatch::{MoeDispatchOptions, run_sparse_moe};
@@ -49,14 +48,22 @@ pub struct Inkling2Model {
 impl Inkling2Model {
     pub fn load(ctx: &CudaContext, path: &Path, opts: &LoadOptions) -> ModelResult<Self> {
         let reader = ArtifactReader::open(path)?;
-        let dir = reader.directory().clone();
-        let config = parse_inkling2_config(&dir, opts)?;
-        let mut store = ArtifactWeightStore::load_all(ctx, &reader, &[])?;
+        Self::load_from_reader(ctx, &reader, opts)
+    }
+
+    pub fn load_from_reader(
+        ctx: &CudaContext,
+        reader: &ArtifactReader,
+        opts: &LoadOptions,
+    ) -> ModelResult<Self> {
+        let dir = reader.directory();
+        let config = parse_inkling2_config(dir, opts)?;
+        let mut store = ArtifactWeightStore::load_all(ctx, reader, &[])?;
         if let Some(lora_path) = &opts.lora {
             let lora = PeftLoraAdapter::load(lora_path)?;
             store.attach_peft_lora(ctx, &lora)?;
         }
-        let weights = bind_inkling2_weights(&store, &dir, &config.text)?;
+        let weights = bind_inkling2_weights(&store, dir, &config.text)?;
         Ok(Self {
             config,
             store,
@@ -99,6 +106,41 @@ impl Inkling2Model {
         stream: &CudaStream,
         state: &mut Inkling2State,
         tokens: &[i32],
+    ) -> ModelResult<Vec<f32>> {
+        self.forward_impl(ctx, stream, state, tokens, false, true)
+    }
+
+    /// Executes Inkling2 forward pass returning only the final token's `[vocab]` FP32 logits.
+    pub fn forward_last(
+        &self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        state: &mut Inkling2State,
+        tokens: &[i32],
+    ) -> ModelResult<Vec<f32>> {
+        self.forward_impl(ctx, stream, state, tokens, true, true)
+    }
+
+    /// Executes Inkling2 forward pass updating KV state while skipping `output_head`.
+    pub fn forward_skip_logits(
+        &self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        state: &mut Inkling2State,
+        tokens: &[i32],
+    ) -> ModelResult<()> {
+        let _ = self.forward_impl(ctx, stream, state, tokens, true, false)?;
+        Ok(())
+    }
+
+    fn forward_impl(
+        &self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        state: &mut Inkling2State,
+        tokens: &[i32],
+        last_only: bool,
+        emit_logits: bool,
     ) -> ModelResult<Vec<f32>> {
         if tokens.is_empty() {
             return Err(ModelError::InvalidInput("empty token slice".into()));
@@ -332,29 +374,43 @@ impl Inkling2Model {
             }
         }
 
-        ex.rmsnorm(
-            &cur,
+        if !emit_logits {
+            state.past_len += t;
+            return Ok(Vec::new());
+        }
+        let rows = if last_only { 1 } else { t };
+        let cur_ptr = if last_only && t > 1 {
+            cur.as_device_ptr() + ((t - 1) * h * 2) as u64
+        } else {
+            cur.as_device_ptr()
+        };
+        rmsnorm_bf16(
+            ex.cache,
+            ctx,
+            stream,
+            cur_ptr,
             self.weights.final_norm.direct_ptr()?,
-            &normed,
-            t,
+            None,
+            normed.as_device_ptr(),
+            rows,
             h,
             cfg.rms_norm_eps,
             RmsEpilogue::Plain,
         )?;
         let voc = cfg.vocab_size as usize;
-        let logits = ex.alloc_f32(t * voc)?;
-        ex.project_f32(&self.weights.output_head, &normed, t, &logits)?;
+        let logits = ex.alloc_f32(rows * voc)?;
+        ex.project_f32(&self.weights.output_head, &normed, rows, &logits)?;
         tanh_softcap_f32(
             ex.cache,
             ctx,
             stream,
             logits.as_device_ptr(),
             logits.as_device_ptr(),
-            t * voc,
+            rows * voc,
             cfg.final_logit_softcap,
         )?;
         state.past_len += t;
-        ex.download_f32(&logits, t * voc)
+        ex.download_f32(&logits, rows * voc)
     }
 }
 
@@ -390,70 +446,4 @@ fn run_block_mix(
         h,
         eps,
     )?)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_message_gate(
-    ex: GpuExec<'_>,
-    gate: &MessageGateWeights,
-    x: &DeviceBuffer,
-    msg: &DeviceBuffer,
-    out: &DeviceBuffer,
-    t: usize,
-    h: usize,
-    rank: usize,
-    eps: f32,
-) -> ModelResult<()> {
-    let ones = vec![bf16::from_f32(1.0).to_bits(); h];
-    let ones_raw: Vec<u8> = ones.iter().flat_map(|b| b.to_le_bytes()).collect();
-    let mut ones_dev = DeviceBuffer::alloc(ex.ctx, ones_raw.len())?;
-    ones_dev.copy_from_host(&ones_raw)?;
-
-    let (xn, mn, cat) = (
-        ex.alloc_bf16(t * h)?,
-        ex.alloc_bf16(t * h)?,
-        ex.alloc_bf16(t * 2 * h)?,
-    );
-    ex.rmsnorm(
-        x,
-        ones_dev.as_device_ptr(),
-        &xn,
-        t,
-        h,
-        eps,
-        RmsEpilogue::Plain,
-    )?;
-    ex.rmsnorm(
-        msg,
-        ones_dev.as_device_ptr(),
-        &mn,
-        t,
-        h,
-        eps,
-        RmsEpilogue::Plain,
-    )?;
-    ex.scatter_2d(&xn, &cat, t, h, 2 * h, 0)?;
-    ex.scatter_2d(&mn, &cat, t, h, 2 * h, h)?;
-
-    let (z, f_buf, g_buf) = (
-        ex.alloc_bf16(t * rank)?,
-        ex.alloc_bf16(t * h)?,
-        ex.alloc_bf16(t * h)?,
-    );
-    ex.project(&gate.down, &cat, t, &z)?;
-    ex.project(&gate.forget, &z, t, &f_buf)?;
-    ex.project(&gate.gain, &z, t, &g_buf)?;
-    gated_blend_bf16(
-        ex.cache,
-        ex.ctx,
-        ex.stream,
-        x.as_device_ptr(),
-        msg.as_device_ptr(),
-        f_buf.as_device_ptr(),
-        g_buf.as_device_ptr(),
-        out.as_device_ptr(),
-        t * h,
-    )?;
-    ex.stream.synchronize()?;
-    Ok(())
 }

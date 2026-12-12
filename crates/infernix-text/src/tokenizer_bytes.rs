@@ -77,10 +77,13 @@ pub struct BpeMergeTable {
 }
 
 impl BpeMergeTable {
-    /// Builds a merge table sized to the next power of two strictly > `2 * rule_count`.
+    /// Builds a merge table sized to a power of two strictly > `load_factor_divisor * rule_count`.
     pub fn with_capacity(rule_count: usize) -> Self {
-        let mut cap = 8usize;
-        while cap <= rule_count.saturating_mul(2) {
+        let text = &infernix_core::tuning::active_tuning().text;
+        let min_cap = text.bpe_min_capacity.max(2).next_power_of_two();
+        let mult = text.bpe_load_factor_divisor.max(2);
+        let mut cap = min_cap;
+        while cap <= rule_count.saturating_mul(mult) {
             cap = cap.saturating_mul(2);
         }
         Self {

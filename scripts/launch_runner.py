@@ -28,10 +28,14 @@ from launch_probes import (
     stage_webui,
 )
 from launch_tui import DashModel, LivePanel, StageState, Style
+from launch_tuning import SCRIPTS_TUNING
 
 
 def cargo_unit_count() -> int:
-    rc, out = run_capture(["cargo", "metadata", "--format-version=1"], timeout=20)
+    rc, out = run_capture(
+        ["cargo", "metadata", "--format-version=1"],
+        timeout=SCRIPTS_TUNING.cargo_metadata_timeout_secs,
+    )
     if rc != 0 or not out:
         return 120
     try:
@@ -124,7 +128,7 @@ def stage_build(
             frac = min(0.98, len(seen) / total_units)
             stg.frac, model.active_frac = frac, frac
             model.active_detail = f"Compiled {name} ({len(seen)}/{total_units} units)"
-            if now - last_draw >= 0.08:
+            if now - last_draw >= (SCRIPTS_TUNING.build_redraw_interval_ms / 1000.0):
                 panel.draw(model)
                 last_draw = now
         elif reason == "compiler-message":
@@ -206,7 +210,9 @@ def resolve_user_path(raw: str, caller_cwd: pathlib.Path, fallback_root: pathlib
     return cand_root if cand_root.exists() else cand_cwd
 
 
-def stop_child(proc: subprocess.Popen[str], timeout_s: float = 15.0) -> int:
+def stop_child(
+    proc: subprocess.Popen[str], timeout_s: float = SCRIPTS_TUNING.stop_child_timeout_secs
+) -> int:
     if proc.poll() is not None:
         return proc.returncode
     proc.terminate()
@@ -219,7 +225,9 @@ def stop_child(proc: subprocess.Popen[str], timeout_s: float = 15.0) -> int:
 
 def http_ready(url: str) -> bool:
     try:
-        with urllib.request.urlopen(url, timeout=0.4) as resp:
+        with urllib.request.urlopen(
+            url, timeout=SCRIPTS_TUNING.http_ready_probe_timeout_secs
+        ) as resp:
             return 200 <= resp.status < 300
     except (urllib.error.URLError, TimeoutError, OSError):
         return False
@@ -322,7 +330,11 @@ def stage_launch(
     signal.signal(signal.SIGTERM, handle_sig)
 
     try:
-        timeout_s = 600.0 if args.serve else 30.0
+        timeout_s = (
+            SCRIPTS_TUNING.serve_ready_timeout_secs
+            if args.serve
+            else SCRIPTS_TUNING.launcher_ready_timeout_secs
+        )
         while True:
             if stop_requested:
                 stop_child(proc)

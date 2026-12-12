@@ -162,9 +162,12 @@ impl AblateSidecar {
             let g_f32 = st.read_f32("gate")?;
             let g_f64: Vec<f64> = g_f32.iter().map(|&x| f64::from(x)).collect();
             let norm = l2_norm_f64(&g_f64)?;
-            if (norm - 1.0).abs() > GATE_UNIT_TOLERANCE {
+            let gate_tol = infernix_core::tuning::active_tuning()
+                .artifact
+                .ablate_gate_unit_tolerance;
+            if (norm - 1.0).abs() > gate_tol {
                 return Err(ArtifactError::InvalidArtifact(format!(
-                    "ablate gate norm {norm} deviates from unit length (> {GATE_UNIT_TOLERANCE})"
+                    "ablate gate norm {norm} deviates from unit length (> {gate_tol})"
                 )));
             }
             let threshold = cfg
@@ -238,9 +241,12 @@ fn l2_norm_f64(vec: &[f64]) -> ArtifactResult<f64> {
 fn normalize_direction(vals: &[f32], label: &str) -> ArtifactResult<Vec<f64>> {
     let f64s: Vec<f64> = vals.iter().map(|&v| f64::from(v)).collect();
     let norm = l2_norm_f64(&f64s)?;
-    if norm < MIN_NORM {
+    let min_norm = infernix_core::tuning::active_tuning()
+        .artifact
+        .ablate_min_norm;
+    if norm < min_norm {
         return Err(ArtifactError::InvalidArtifact(format!(
-            "{label}: direction L2 norm {norm} < minimum {MIN_NORM}"
+            "{label}: direction L2 norm {norm} < minimum {min_norm}"
         )));
     }
     Ok(f64s.into_iter().map(|x| x / norm).collect())
@@ -285,9 +291,12 @@ fn parse_alpha_lane(
 }
 
 fn validate_alpha(alpha: f64, label: &str) -> ArtifactResult<()> {
-    if !alpha.is_finite() || !(0.0..=ALPHA_MAX).contains(&alpha) {
+    let alpha_max = infernix_core::tuning::active_tuning()
+        .artifact
+        .ablate_alpha_max;
+    if !alpha.is_finite() || !(0.0..=alpha_max).contains(&alpha) {
         return Err(ArtifactError::InvalidArtifact(format!(
-            "{label}: alpha {alpha} outside [0.0, {ALPHA_MAX}]"
+            "{label}: alpha {alpha} outside [0.0, {alpha_max}]"
         )));
     }
     Ok(())

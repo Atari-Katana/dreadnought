@@ -21,11 +21,14 @@ pub fn smart_resize(
             "smart_resize requires positive height, width, and factor".into(),
         ));
     }
+    let max_aspect = infernix_core::tuning::active_tuning()
+        .media
+        .vision_max_aspect_ratio;
     let h_f = f64::from(height);
     let w_f = f64::from(width);
-    if h_f.max(w_f) / h_f.min(w_f) > MAX_ASPECT_RATIO {
+    if h_f.max(w_f) / h_f.min(w_f) > max_aspect {
         return Err(MediaError::InvalidInput(format!(
-            "aspect ratio exceeds {MAX_ASPECT_RATIO} for {width}x{height}"
+            "aspect ratio exceeds {max_aspect} for {width}x{height}"
         )));
     }
     if min_pixels > max_pixels || max_pixels == 0 {

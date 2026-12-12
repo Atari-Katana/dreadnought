@@ -453,6 +453,9 @@ fn run_llama_eval(o: &Opts, cmp: bool) -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
+    if let Err(e) = infernix_core::tuning::load_and_install_default_profile(None) {
+        eprintln!("warning: tuning profile load failed: {e}");
+    }
     let args: Vec<String> = std::env::args().collect();
     let bin = args.first().map_or("infernix-certify", String::as_str);
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -465,7 +468,8 @@ fn run() -> Result<(), String> {
     if fmt == "llama-kld" && o.cmd != "reference" {
         return Err("bad --format".into());
     }
-    let ctx = o.u32("--context", 512, true)?;
+    let def_ctx = infernix_core::tuning::active_tuning().tools.certify_context;
+    let ctx = o.u32("--context", def_ctx, true)?;
     match o.cmd.as_str() {
         "llama-base" => run_llama_base(&o),
         "reference" if fmt == "llama-kld" => run_llama_base(&o),

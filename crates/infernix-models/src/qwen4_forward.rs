@@ -8,13 +8,11 @@ use infernix_artifact::reader::ArtifactReader;
 use infernix_core::cuda::{CudaContext, CudaStream, DeviceBuffer};
 use infernix_core::kv_format::KvCacheStorage;
 use infernix_ops::KernelCache;
-use infernix_ops::elementwise::embed_gather_bf16;
 use infernix_ops::norm_rope::RmsEpilogue;
-use infernix_ops::stream_mix::{
-    broadcast_streams_bf16, hc_gates_bf16, hc_mix_collapse_bf16, init_streams_bf16,
-};
+use infernix_ops::stream_mix::{hc_gates_bf16, hc_mix_collapse_bf16, init_streams_bf16};
 
 use crate::error::{ModelError, ModelResult};
+use crate::forward_scratch::ForwardScratch;
 use crate::gdn_layer::{GdnLayerState, GdnRunDims, run_gdn_layer};
 use crate::gpu_exec::GpuExec;
 use crate::kv_state::PagedKvLayer;
@@ -23,15 +21,16 @@ use crate::moe_dispatch::{MoeDispatchOptions, run_sparse_moe};
 use crate::qwen4_config::{GateActivation, MixerKind, Qwen4Config, parse_qwen4_config};
 use crate::qwen4_ngram::NgramHash;
 use crate::qwen4_weights::{
-    HyperConnectionWeights, PleWeights, QsaAttentionWeights, Qwen4MixerWeights, Qwen4Weights,
-    bind_qwen4_weights,
+    HyperConnectionWeights, PleWeights, Qwen4MixerWeights, Qwen4Weights, bcast_streams_q4,
+    bind_qwen4_weights, gather_emb_q4, run_qsa_attention,
 };
-use crate::weights_loader::{ArtifactWeightStore, DeviceWeight};
+use crate::weights_loader::ArtifactWeightStore;
 
 /// Active GPU sequence state for a running Qwen4 session.
 pub struct Qwen4State {
     pub kv_layers: Vec<PagedKvLayer>,
     pub gdn_layers: Vec<GdnLayerState>,
+    pub scratch: ForwardScratch,
     pub token_history: Vec<i32>,
     pub past_len: usize,
 }
@@ -62,15 +61,23 @@ pub struct Qwen4Model {
 impl Qwen4Model {
     pub fn load(ctx: &CudaContext, path: &Path, opts: &LoadOptions) -> ModelResult<Self> {
         let reader = ArtifactReader::open(path)?;
-        let dir = reader.directory().clone();
-        let config = parse_qwen4_config(&dir, opts)?;
+        Self::load_from_reader(ctx, &reader, opts)
+    }
+
+    pub fn load_from_reader(
+        ctx: &CudaContext,
+        reader: &ArtifactReader,
+        opts: &LoadOptions,
+    ) -> ModelResult<Self> {
+        let dir = reader.directory();
+        let config = parse_qwen4_config(dir, opts)?;
         let ngram_hash = NgramHash::new(config.ple.ngram, config.ple.layer)?;
-        let mut store = ArtifactWeightStore::load_all(ctx, &reader, &[])?;
+        let mut store = ArtifactWeightStore::load_all(ctx, reader, &[])?;
         if let Some(lora_path) = &opts.lora {
             let lora = PeftLoraAdapter::load(lora_path)?;
             store.attach_peft_lora(ctx, &lora)?;
         }
-        let weights = bind_qwen4_weights(&store, &dir, &config)?;
+        let weights = bind_qwen4_weights(&store, dir, &config)?;
         Ok(Self {
             config,
             ngram_hash,
@@ -113,6 +120,7 @@ impl Qwen4Model {
         Ok(Qwen4State {
             kv_layers,
             gdn_layers,
+            scratch: ForwardScratch::new(ctx)?,
             token_history: Vec::new(),
             past_len: 0,
         })
@@ -125,6 +133,41 @@ impl Qwen4Model {
         stream: &CudaStream,
         state: &mut Qwen4State,
         tokens: &[i32],
+    ) -> ModelResult<Vec<f32>> {
+        self.forward_impl(ctx, stream, state, tokens, false, true)
+    }
+
+    /// Executes Qwen4 forward pass returning only the final token's `[vocab]` FP32 logits.
+    pub fn forward_last(
+        &self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        state: &mut Qwen4State,
+        tokens: &[i32],
+    ) -> ModelResult<Vec<f32>> {
+        self.forward_impl(ctx, stream, state, tokens, true, true)
+    }
+
+    /// Executes Qwen4 forward pass updating KV/GDN/history state while skipping `output_head`.
+    pub fn forward_skip_logits(
+        &self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        state: &mut Qwen4State,
+        tokens: &[i32],
+    ) -> ModelResult<()> {
+        let _ = self.forward_impl(ctx, stream, state, tokens, true, false)?;
+        Ok(())
+    }
+
+    fn forward_impl(
+        &self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        state: &mut Qwen4State,
+        tokens: &[i32],
+        last_only: bool,
+        emit_logits: bool,
     ) -> ModelResult<Vec<f32>> {
         if tokens.is_empty() {
             return Err(ModelError::InvalidInput("empty token slice".into()));
@@ -143,7 +186,7 @@ impl Qwen4Model {
 
         let tok_dev = ex.upload_i32(tokens)?;
         let hidden0 = ex.alloc_bf16(t * h)?;
-        gather_emb(
+        gather_emb_q4(
             ex,
             &self.weights.token_embedding,
             &tok_dev,
@@ -175,8 +218,9 @@ impl Qwen4Model {
             let compact = self.config.compact_layer_indices[layer_idx] as usize;
             match &layer.mixer {
                 Qwen4MixerWeights::Attention(aw) => {
-                    self.run_attention(
+                    run_qsa_attention(
                         ex,
+                        &self.config,
                         aw,
                         &mut state.kv_layers[compact],
                         &x_in,
@@ -201,14 +245,15 @@ impl Qwen4Model {
                         ex,
                         gw,
                         &mut state.gdn_layers[compact],
+                        &mut state.scratch,
                         dims,
-                        &x_in,
+                        x_in.as_device_ptr(),
                         t,
-                        &y_out,
+                        y_out.as_device_ptr(),
                     )?;
                 }
             }
-            bcast_streams(ex, &y_out, &inject_buf, &streams_buf, [t, s, h])?;
+            bcast_streams_q4(ex, &y_out, &inject_buf, &streams_buf, [t, s, h])?;
 
             self.run_hc_mix(
                 ex,
@@ -244,22 +289,52 @@ impl Qwen4Model {
                 t,
                 y_out.as_device_ptr(),
             )?;
-            bcast_streams(ex, &y_out, &inject_buf, &streams_buf, [t, s, h])?;
+            bcast_streams_q4(ex, &y_out, &inject_buf, &streams_buf, [t, s, h])?;
         }
 
-        self.run_hc_mix(
-            ex,
-            &self.weights.final_mixer,
-            [&streams_buf, &x_in],
-            None,
-            t,
-        )?;
+        if !emit_logits {
+            state.token_history.extend_from_slice(tokens);
+            state.past_len += t;
+            return Ok(Vec::new());
+        }
+        let rows = if last_only { 1 } else { t };
+        let (x_src, off) = if last_only && t > 1 {
+            (&streams_buf, 0usize) // mix only last token below
+        } else {
+            (&x_in, 0usize)
+        };
+        let _ = (x_src, off);
+        let final_in = if last_only && t > 1 {
+            let last_streams = streams_buf.as_device_ptr() + ((t - 1) * sh * 2) as u64;
+            let row_slice = DeviceBuffer::alloc(ctx, sh * 2)?;
+            let drv = infernix_core::cuda::CudaDriver::global()?;
+            let rc = unsafe {
+                (drv.cu_memcpy_d_to_d_async)(
+                    row_slice.as_device_ptr(),
+                    last_streams,
+                    sh * 2,
+                    stream.raw(),
+                )
+            };
+            drv.check(rc, "cuMemcpyDtoDAsync_v2")?;
+            self.run_hc_mix(ex, &self.weights.final_mixer, [&row_slice, &x_in], None, 1)?;
+            &x_in
+        } else {
+            self.run_hc_mix(
+                ex,
+                &self.weights.final_mixer,
+                [&streams_buf, &x_in],
+                None,
+                t,
+            )?;
+            &x_in
+        };
         let v = self.config.vocab_size as usize;
-        let logits = ex.alloc_f32(t * v)?;
-        ex.project_f32(&self.weights.output_head, &x_in, t, &logits)?;
+        let logits = ex.alloc_f32(rows * v)?;
+        ex.project_f32(&self.weights.output_head, final_in, rows, &logits)?;
         state.token_history.extend_from_slice(tokens);
         state.past_len += t;
-        ex.download_f32(&logits, t * v)
+        ex.download_f32(&logits, rows * v)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -294,7 +369,7 @@ impl Qwen4Model {
                 .map(|tok| row_ids[tok * n_heads + head] as i32)
                 .collect();
             let id_dev = ex.upload_i32(&head_ids)?;
-            gather_emb(ex, table, &id_dev, &head_tmp, [t, hw, table_rows])?;
+            gather_emb_q4(ex, table, &id_dev, &head_tmp, [t, hw, table_rows])?;
             ex.scatter_2d(&head_tmp, &embed_buf, t, hw, ed, head * hw)?;
         }
         let val_proj = ex.alloc_bf16(t * h)?;
@@ -302,7 +377,7 @@ impl Qwen4Model {
         let ones_raw: Vec<u8> = (0..t * s).flat_map(|_| 1.0f32.to_le_bytes()).collect();
         let mut inj = DeviceBuffer::alloc(ex.ctx, ones_raw.len())?;
         inj.copy_from_host(&ones_raw)?;
-        bcast_streams(ex, &val_proj, &inj, streams, [t, s, h])?;
+        bcast_streams_q4(ex, &val_proj, &inj, streams, [t, s, h])?;
         ex.stream.synchronize()?;
         Ok(())
     }
@@ -366,105 +441,4 @@ impl Qwen4Model {
         ex.stream.synchronize()?;
         Ok(())
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_attention(
-        &self,
-        ex: GpuExec<'_>,
-        w: &QsaAttentionWeights,
-        kv: &mut PagedKvLayer,
-        x_in: &DeviceBuffer,
-        pos1: &DeviceBuffer,
-        past_len: usize,
-        t: usize,
-        out: &DeviceBuffer,
-    ) -> ModelResult<()> {
-        let (a, r) = (self.config.attention, &self.config.rope);
-        let (nh, nkv, hd) = (a.heads as usize, a.kv_heads as usize, a.head_dim as usize);
-        let (qw, kw) = (nh * hd, nkv * hd);
-        let (q, k, gate, v, attn) = (
-            ex.alloc_bf16(t * qw)?,
-            ex.alloc_bf16(t * kw)?,
-            ex.alloc_bf16(t * qw)?,
-            ex.alloc_bf16(t * kw)?,
-            ex.alloc_bf16(t * qw)?,
-        );
-        for (wt, dst) in [
-            (&w.query, &q),
-            (&w.key, &k),
-            (&w.gate, &gate),
-            (&w.value, &v),
-        ] {
-            ex.project(wt, x_in, t, dst)?;
-        }
-        for (buf, wt, rows) in [(&q, &w.query_norm, t * nh), (&k, &w.key_norm, t * nkv)] {
-            ex.rmsnorm(
-                buf,
-                wt.direct_ptr()?,
-                buf,
-                rows,
-                hd,
-                self.config.rms_norm_eps,
-                RmsEpilogue::Offset,
-            )?;
-        }
-        ex.apply_rope(
-            pos1,
-            None,
-            &q,
-            &k,
-            t,
-            nh,
-            nkv,
-            hd,
-            r.rotary_dim as usize,
-            r.theta,
-            r.mrope_section,
-        )?;
-        kv.append_and_attend(
-            ex.cache,
-            ex.ctx,
-            ex.stream,
-            q.as_device_ptr(),
-            k.as_device_ptr(),
-            v.as_device_ptr(),
-            attn.as_device_ptr(),
-            past_len,
-            t,
-            nh,
-            1.0 / (hd as f32).sqrt(),
-            0,
-            None,
-        )?;
-        ex.sigmoid_mul(&attn, &gate, &attn, t * qw)?;
-        ex.project(&w.output, &attn, t, out)?;
-        ex.stream.synchronize()?;
-        Ok(())
-    }
-}
-
-fn gather_emb(
-    ex: GpuExec<'_>,
-    tbl: &DeviceWeight,
-    ids: &DeviceBuffer,
-    out: &DeviceBuffer,
-    d: [usize; 3],
-) -> ModelResult<()> {
-    let (p, i, o) = (tbl.direct_ptr()?, ids.as_device_ptr(), out.as_device_ptr());
-    Ok(embed_gather_bf16(
-        ex.cache, ex.ctx, ex.stream, p, i, o, d[0], d[1], d[2],
-    )?)
-}
-
-fn bcast_streams(
-    ex: GpuExec<'_>,
-    y: &DeviceBuffer,
-    inj: &DeviceBuffer,
-    st: &DeviceBuffer,
-    d: [usize; 3],
-) -> ModelResult<()> {
-    let (yp, ip, sp) = (y.as_device_ptr(), inj.as_device_ptr(), st.as_device_ptr());
-    Ok(broadcast_streams_bf16(
-        ex.cache, ex.ctx, ex.stream, yp, ip, sp, d[0], d[1], d[2],
-    )?)
 }

@@ -49,12 +49,13 @@ CRATE_TIERS: dict[str, int] = {
     "infernix-product": 4,
     "infernix-serving": 5,
     "infernix-launcher-core": 5,
-    "infernix": 6,
-    "infernix-serve": 6,
-    "infernix-launcher": 6,
-    "infernix-perplexity": 6,
-    "infernix-certify": 6,
-    "infernix-tools": 6,
+    "infernix-autotune": 6,
+    "infernix": 7,
+    "infernix-serve": 7,
+    "infernix-launcher": 7,
+    "infernix-perplexity": 7,
+    "infernix-certify": 7,
+    "infernix-tools": 7,
 }
 
 

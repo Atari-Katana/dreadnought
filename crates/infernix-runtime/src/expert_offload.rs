@@ -203,10 +203,15 @@ impl LfruPolicy {
         out.victims.clear();
 
         self.now += 1;
+        let rt = &infernix_core::tuning::active_tuning().runtime;
         if self.halving_period != 0 && self.now.is_multiple_of(u64::from(self.halving_period)) {
             for c in &mut self.count {
-                let h = *c * 0.5;
-                *c = if h < K_COUNT_FLOOR { 0.0 } else { h };
+                let h = *c * rt.expert_lfru_decay;
+                *c = if h < rt.expert_lfru_count_floor {
+                    0.0
+                } else {
+                    h
+                };
             }
         }
 

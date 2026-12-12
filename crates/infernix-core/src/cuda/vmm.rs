@@ -9,7 +9,7 @@ use super::driver::CudaDriver;
 use super::ffi::*;
 use crate::error::{CoreError, CoreResult};
 
-/// Returns the minimum CUDA VMM physical allocation granularity for `ctx`.
+/// Returns the active CUDA VMM physical allocation granularity for `ctx`.
 pub fn vmm_granularity(ctx: &CudaContext) -> CoreResult<usize> {
     if !ctx.info().vmm_supported {
         return Err(CoreError::InvalidArgument(
@@ -18,10 +18,16 @@ pub fn vmm_granularity(ctx: &CudaContext) -> CoreResult<usize> {
     }
     let drv = CudaDriver::global()?;
     let prop = device_alloc_prop(ctx.ordinal());
-    let mut gran = 0usize;
-    let rc = unsafe {
-        (drv.cu_mem_get_allocation_granularity)(&mut gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM)
+    let mode = if crate::tuning::active_tuning()
+        .core
+        .vmm_use_recommended_granularity
+    {
+        CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
+    } else {
+        CU_MEM_ALLOC_GRANULARITY_MINIMUM
     };
+    let mut gran = 0usize;
+    let rc = unsafe { (drv.cu_mem_get_allocation_granularity)(&mut gran, &prop, mode) };
     drv.check(rc, "cuMemGetAllocationGranularity")?;
     Ok(gran)
 }
@@ -108,8 +114,13 @@ impl VmmArena {
             },
             flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
         };
-        let chunk = self.granularity;
+        let mult = crate::tuning::active_tuning()
+            .core
+            .vmm_chunk_granularity_mult
+            .max(1);
+        let max_chunk = self.granularity.saturating_mul(mult).max(self.granularity);
         while current < aligned {
+            let chunk = (aligned - current).min(max_chunk);
             let mut handle: CUmemGenericAllocationHandle = 0;
             let rc = unsafe { (drv.cu_mem_create)(&mut handle, chunk, &prop, 0) };
             drv.check(rc, "cuMemCreate")?;

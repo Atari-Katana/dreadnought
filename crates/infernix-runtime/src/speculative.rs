@@ -147,7 +147,15 @@ pub fn calibrated_neural_steps(cal: &DraftCalibration, max_steps: usize, rem_gen
         return 0;
     }
     let ones = vec![1.0f32; cap];
-    calibrated_draft_length(cal, &ones, cap, 0.15, 0.25, 1.0)
+    let rt = &infernix_core::tuning::active_tuning().runtime;
+    calibrated_draft_length(
+        cal,
+        &ones,
+        cap,
+        rt.spec_cal_per_draft_cost,
+        rt.spec_cal_proposal_cost,
+        rt.spec_cal_verify_cost,
+    )
 }
 
 pub fn resolve_speculative_backend(
@@ -229,7 +237,9 @@ impl NgramProposer {
             min_match: (min_match as usize).clamp(2, 64),
             max_draft: (max_draft as usize).clamp(0, 63),
             archive: VecDeque::new(),
-            max_archive: 16_384,
+            max_archive: infernix_core::tuning::active_tuning()
+                .runtime
+                .spec_ngram_max_archive,
         }
     }
 

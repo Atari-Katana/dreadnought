@@ -88,3 +88,104 @@ pub fn decode_ue8m0_f64(word: u8) -> Option<f64> {
     }
     Some(2.0f64.powi((word as i32) - 127))
 }
+
+/// Fast IEEE-754 bit-exact round-to-nearest (ties away? no, ties toward zero) encoder from non-negative `f32` magnitude to E4M3FN byte (`0x00..=0x7e`).
+#[inline]
+pub fn f32_abs_to_e4m3fn_u8(mag: f32) -> u8 {
+    if mag <= 0.0 || mag.is_nan() {
+        return 0;
+    }
+    if mag >= 448.0 {
+        return 0x7e;
+    }
+    if mag < 0.015_625 {
+        let scaled = mag * 512.0;
+        let q = scaled as u32;
+        return if (scaled - q as f32) > 0.5 {
+            (q + 1) as u8
+        } else {
+            q as u8
+        };
+    }
+    let bits = mag.to_bits();
+    let e4 = ((bits >> 23) as i32) - 120;
+    let frac = ((bits >> 20) & 0x07) as u8;
+    let rem = bits & 0x000F_FFFF;
+    let base = ((e4 as u8) << 3) | frac;
+    if rem > 0x0008_0000 { base + 1 } else { base }
+}
+
+/// Fast signed `f32` to FP8 E4M3FN (`0x00..=0x7e`, sign bit `0x80` when negative and non-zero).
+#[inline]
+pub fn f32_to_e4m3fn_u8(val: f32) -> u8 {
+    let mag_code = f32_abs_to_e4m3fn_u8(val.abs());
+    if mag_code == 0 || val >= 0.0 {
+        mag_code
+    } else {
+        mag_code | 0x80
+    }
+}
+
+/// Branchless `f32` to 4-bit E2M1 nibble (`0..=15`) matching nearest-tie-down `decode_e2m1_f64`.
+#[inline]
+pub fn f32_to_e2m1_nibble(val: f32) -> u8 {
+    let ax = val.abs();
+    let best = u8::from(ax > 0.25)
+        + u8::from(ax > 0.75)
+        + u8::from(ax > 1.25)
+        + u8::from(ax > 1.75)
+        + u8::from(ax > 2.5)
+        + u8::from(ax > 3.5)
+        + u8::from(ax > 5.0);
+    if best == 0 || val >= 0.0 {
+        best
+    } else {
+        best | 0x08
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_e4m3fn_and_e2m1_encoders_match_table_oracle() {
+        let tbl: Vec<f64> = (0u8..=0x7e)
+            .map(|c| decode_e4m3fn_f64(c).unwrap())
+            .collect();
+        let ref_e4m3 = |x: f32| -> u8 {
+            let mag = f64::from(x.abs());
+            if mag <= 0.0 || mag.is_nan() {
+                return 0;
+            }
+            let idx = tbl.partition_point(|&v| v < mag);
+            let m = if idx == 0 {
+                0
+            } else if idx >= tbl.len() {
+                (tbl.len() - 1) as u8
+            } else if (tbl[idx] - mag) < (mag - tbl[idx - 1]) {
+                idx as u8
+            } else {
+                (idx - 1) as u8
+            };
+            if m == 0 || x >= 0.0 { m } else { m | 0x80 }
+        };
+        for code in 0u8..=0x7e {
+            let v = tbl[code as usize] as f32;
+            assert_eq!(f32_abs_to_e4m3fn_u8(v), code);
+            assert_eq!(
+                f32_to_e4m3fn_u8(-v),
+                if code == 0 { 0 } else { code | 0x80 }
+            );
+        }
+        for i in 0..10_000 {
+            let x = ((i as f32) * 0.001_37) - 5.0;
+            assert_eq!(f32_to_e4m3fn_u8(x), ref_e4m3(x));
+            let s = ((i as f32) * 0.13) - 600.0;
+            assert_eq!(f32_to_e4m3fn_u8(s), ref_e4m3(s));
+        }
+        assert_eq!(f32_to_e4m3fn_u8(f32::NAN), 0);
+        assert_eq!(f32_to_e2m1_nibble(-3.5), 0x08 | 5);
+        assert_eq!(f32_to_e2m1_nibble(6.0), 7);
+    }
+}

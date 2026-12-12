@@ -1,8 +1,11 @@
 //! `infernix-tools` unified auxiliary utilities: artifact inspect/validate,
 //! Safetensors->v3 conversion, TOML config generation, GPU benchmarks, and reproducible digest.
 
+mod autotune_cmd;
 mod bench_cmd;
 mod bench_infer_cmd;
+mod bench_kernels_cmd;
+mod bench_kernels_helpers;
 mod convert_cmd;
 mod hf_config;
 mod hf_mixers;
@@ -17,8 +20,10 @@ mod quantize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use autotune_cmd::parse_and_run_autotune;
 use bench_cmd::{cmd_bench_gpu, cmd_digest};
 use bench_infer_cmd::parse_and_run_bench_infer;
+use bench_kernels_cmd::parse_and_run_bench_kernels;
 use convert_cmd::{cmd_convert_safetensors, cmd_gen_config};
 use inspect_cmd::{cmd_inspect, cmd_validate};
 use quantize::TargetDType;
@@ -32,8 +37,10 @@ fn usage(argv0: &str) -> String {
            convert-safetensors --input-dir DIR --output OUT.infernix [--shard-mib N] [--dtype bf16|fp32|fp8|q8|q4|nvfp4]\n  \
            gen-config <artifact.infernix> --out FILE.toml [--device N]\n  \
            bench-gpu [--device N] [--m M] [--n N] [--k K] [--iters N]\n  \
+           bench-kernels [--device N] [--iters N] [--warmup N] [--json]\n  \
            bench-infer <artifact.infernix> [--prompt-tokens N] [--max-new N] [--kv-dtype D] [--concurrency N] [--spec M] [--iters N] [--warmup N] [--device N] [--json]\n  \
            digest <artifact.infernix> [--prompt TEXT] [--max-new N] [--device N]\n  \
+           autotune <run|list|show|verify|set|reset> [options]\n  \
            --version | --help"
     )
 }
@@ -51,6 +58,11 @@ fn run() -> Result<(), String> {
     if cmd == "--version" {
         println!("infernix-tools {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    if cmd != "autotune"
+        && let Err(e) = infernix_core::tuning::load_and_install_default_profile(None)
+    {
+        eprintln!("warning: tuning profile load failed: {e}");
     }
 
     let rest = &args[2..];
@@ -156,6 +168,8 @@ fn run() -> Result<(), String> {
             cmd_bench_gpu(device, m, n, k, iters)
         }
         "bench-infer" => parse_and_run_bench_infer(rest),
+        "bench-kernels" => parse_and_run_bench_kernels(rest),
+        "autotune" => parse_and_run_autotune(rest),
         "digest" => {
             let mut art = PathBuf::new();
             let mut prompt = String::from("hello");

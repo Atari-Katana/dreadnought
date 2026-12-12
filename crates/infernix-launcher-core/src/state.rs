@@ -65,8 +65,9 @@ impl LauncherApp {
             store.config.settings.download_dir = default_download_dir(&opts.data_dir);
             let _ = store.save_config();
         }
+        let lt = &infernix_core::tuning::active_tuning().launcher;
         let http_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(lt.http_connect_timeout_secs.max(1)))
             .build()?;
         let (events_tx, _) = broadcast::channel(256);
 
@@ -93,7 +94,9 @@ impl LauncherApp {
             sessions: SessionStore::default(),
             http_client,
             release: Mutex::new(release),
-            activity: Mutex::new(VecDeque::with_capacity(200)),
+            activity: Mutex::new(VecDeque::with_capacity(
+                infernix_core::tuning::active_tuning().launcher.activity_cap,
+            )),
             events_tx,
             skip_autoload: AtomicBool::new(false),
             switch_lock: tokio::sync::Mutex::new(()),
@@ -349,11 +352,12 @@ impl LauncherApp {
         }
         let (cfg, art) = self.find_config_and_artifact(config_id)?;
         let exe = self.resolve_serve_executable()?;
-        let (port, load_to, persist_prefix, cache_dir) = {
+        let (port, load_to, stop_to, persist_prefix, cache_dir) = {
             let st = self.store.lock().unwrap();
             (
                 st.config.settings.child_port,
                 st.config.settings.load_timeout_s,
+                st.config.settings.stop_timeout_s,
                 st.config.settings.persist_prefix_cache,
                 st.data_dir.join("prefix_cache"),
             )
@@ -370,6 +374,7 @@ impl LauncherApp {
                 &art,
                 port,
                 load_to,
+                stop_to,
                 persist_prefix.then_some(cache_dir.as_path()),
             )
             .await;

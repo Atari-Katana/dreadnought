@@ -111,7 +111,10 @@ impl SafetensorsFile {
             )));
         }
         let header_len = u64::from_le_bytes(len_buf);
-        if header_len == 0 || header_len > MAX_HEADER_BYTES {
+        let max_hdr = infernix_core::tuning::active_tuning()
+            .artifact
+            .safetensors_max_header_bytes;
+        if header_len == 0 || header_len > max_hdr {
             return Err(ArtifactError::InvalidArtifact(format!(
                 "{}: invalid Safetensors header length {header_len}",
                 path.display()

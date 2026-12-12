@@ -19,6 +19,41 @@ fn is_system_item(item: &Value) -> bool {
     )
 }
 
+/// Partitions input items into preserved system items, older items to summarize, and recent kept items.
+pub fn partition_compact_items(
+    input_items: Vec<Value>,
+    keep_recent: usize,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let mut preserved_system = Vec::new();
+    let mut conversational = Vec::new();
+    for item in input_items {
+        if is_system_item(&item) {
+            preserved_system.push(item);
+        } else {
+            conversational.push(item);
+        }
+    }
+    let keep_n = keep_recent.min(conversational.len());
+    let split_idx = conversational.len().saturating_sub(keep_n);
+    let recent = conversational.split_off(split_idx);
+    (preserved_system, conversational, recent)
+}
+
+/// Computes available summary token budget after reserving context margin.
+pub fn compute_compact_max_tokens(
+    max_ctx: usize,
+    prompt_tokens_len: usize,
+    margin_tokens: usize,
+    default_summary_tokens: u32,
+) -> Option<u32> {
+    let avail = max_ctx.saturating_sub(prompt_tokens_len.saturating_add(margin_tokens));
+    if avail == 0 {
+        None
+    } else {
+        Some(default_summary_tokens.min(avail as u32))
+    }
+}
+
 fn render_item_for_summary(item: &Value) -> String {
     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
@@ -88,7 +123,9 @@ pub async fn compact_responses(
         return Err(ApiError::invalid_request("'input' must not be empty"));
     }
 
-    let keep_recent = parse_optional_usize(&body, "keep_recent", false)?.unwrap_or(2);
+    let sv = &infernix_core::tuning::active_tuning().serving;
+    let keep_recent = parse_optional_usize(&body, "keep_recent", false)?
+        .unwrap_or(sv.compact_default_keep_recent);
     let target_tokens = parse_optional_usize(&body, "target_tokens", true)?;
     let explicit_max_output = match body.get("max_output_tokens") {
         None | Some(Value::Null) => None,
@@ -105,25 +142,13 @@ pub async fn compact_responses(
     let orig_tokens = encode_responses_prompt(&ctx, &body, &input_items, body.get("tools"), false)?;
     let orig_token_count = u32::try_from(orig_tokens.len()).unwrap_or(u32::MAX);
 
-    let mut preserved_system = Vec::new();
-    let mut conversational = Vec::new();
-    for item in input_items {
-        if is_system_item(&item) {
-            preserved_system.push(item);
-        } else {
-            conversational.push(item);
-        }
-    }
-
-    let keep_n = keep_recent.min(conversational.len());
-    let split_idx = conversational.len().saturating_sub(keep_n);
-    let older = &conversational[..split_idx];
-    let recent = &conversational[split_idx..];
+    let (preserved_system, older, recent) = partition_compact_items(input_items, keep_recent);
     let within_budget = target_tokens.is_some_and(|t| orig_tokens.len() <= t);
 
     if older.is_empty() || within_budget {
         let mut output = preserved_system;
-        output.extend(conversational);
+        output.extend(older);
+        output.extend(recent);
         return Ok(Json(json!({
             "id": next_id("cmp"),
             "object": "response.compaction",
@@ -162,15 +187,17 @@ pub async fn compact_responses(
     };
     let max_tokens = match explicit_max_output {
         Some(m) => m,
-        None => {
-            let avail = max_ctx.saturating_sub(prompt_tokens.len() + 8);
-            if avail == 0 {
-                return Err(ApiError::invalid_request(
-                    "compaction summarization prompt exceeds configured max_context",
-                ));
-            }
-            128u32.min(avail as u32)
-        }
+        None => compute_compact_max_tokens(
+            max_ctx,
+            prompt_tokens.len(),
+            sv.compact_context_margin_tokens,
+            sv.compact_default_summary_tokens,
+        )
+        .ok_or_else(|| {
+            ApiError::invalid_request(
+                "compaction summarization prompt exceeds configured max_context",
+            )
+        })?,
     };
 
     let req = GenerationRequest {
@@ -214,7 +241,7 @@ pub async fn compact_responses(
 
     let mut output = preserved_system;
     output.push(summary_item);
-    output.extend_from_slice(recent);
+    output.extend(recent);
 
     Ok(Json(json!({
         "id": next_id("cmp"),

@@ -7,9 +7,11 @@ use infernix_ops::elementwise::{
     cast_bf16_to_f32, cast_f32_to_bf16, l2norm_bf16, residual_add_bf16, sigmoid_gate_mul_bf16,
 };
 use infernix_ops::linear::LinearOutDType;
+use infernix_ops::moe_sampling::{argmax_with_logprob_f32, sample_logits_with_logprob_f32};
 use infernix_ops::norm_rope::{RmsEpilogue, mrope_3d_bf16, rmsnorm_bf16, rope_1d_bf16};
 
 use crate::error::ModelResult;
+use crate::forward_scratch::ForwardScratch;
 use crate::weights_loader::DeviceWeight;
 
 /// Bundled GPU execution context keeping forward-pass dispatch concise and readable.
@@ -70,6 +72,60 @@ impl<'a> GpuExec<'a> {
             y.as_device_ptr(),
             LinearOutDType::F32,
         )
+    }
+
+    /// Runs GPU argmax or Gumbel-max categorical sampling on `sc.logits_f32` and transfers 8B async.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_device_logits(
+        &self,
+        sc: &mut ForwardScratch,
+        vocab_size: usize,
+        temperature: f32,
+        top_k: u32,
+        top_p: f32,
+        min_p: f32,
+        seed: u64,
+    ) -> ModelResult<(i32, f32)> {
+        sc.ensure_sample_out(self.ctx, self.stream)?;
+        let logits_ptr = sc.logits_f32.as_device_ptr();
+        let tok_ptr = sc.sample_out_dev.as_device_ptr();
+        let lp_ptr = tok_ptr + 4;
+        if temperature <= 0.0 || top_k == 1 {
+            argmax_with_logprob_f32(
+                self.cache,
+                self.ctx,
+                self.stream,
+                logits_ptr,
+                tok_ptr,
+                lp_ptr,
+                vocab_size,
+            )?;
+        } else {
+            sample_logits_with_logprob_f32(
+                self.cache,
+                self.ctx,
+                self.stream,
+                logits_ptr,
+                tok_ptr,
+                lp_ptr,
+                vocab_size,
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                seed,
+            )?;
+        }
+        // SAFETY: `sample_out_pinned` is >= 8B page-locked host memory; synchronized immediately below.
+        unsafe {
+            sc.sample_out_dev
+                .copy_to_host_async(&mut sc.sample_out_pinned.as_mut_slice()[..8], self.stream)?;
+        }
+        self.stream.synchronize()?;
+        let raw = &sc.sample_out_pinned.as_slice()[..8];
+        let tok = i32::from_ne_bytes(raw[0..4].try_into().unwrap());
+        let lp = f32::from_ne_bytes(raw[4..8].try_into().unwrap());
+        Ok((tok, lp))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1,11 +1,10 @@
 //! Native Rust quantization codecs for `convert-safetensors --dtype`
 //! (`bf16`, `fp32`, `fp8`, `q8`, `q4`, `nvfp4`).
 
-use std::sync::OnceLock;
-
 use infernix_artifact::safetensors::{SafetensorsDType, SafetensorsFile, SafetensorsTensor};
 use infernix_core::dtype::{
-    bf16_bits_to_f32, decode_e4m3fn_f64, f32_to_bf16_bits, f32_to_fp16_bits, fp16_bits_to_f32,
+    bf16_bits_to_f32, decode_e4m3fn_f64, f32_abs_to_e4m3fn_u8, f32_to_bf16_bits,
+    f32_to_e2m1_nibble, f32_to_e4m3fn_u8, f32_to_fp16_bits, fp16_bits_to_f32,
 };
 use infernix_core::weight::{QType, QuantLayout, weight_geometry};
 
@@ -113,71 +112,16 @@ fn encode_dense_fp32(
     Ok(out)
 }
 
-fn e4m3fn_table() -> &'static [f64; 127] {
-    static TBL: OnceLock<[f64; 127]> = OnceLock::new();
-    TBL.get_or_init(|| {
-        std::array::from_fn(|i| decode_e4m3fn_f64(i as u8).expect("valid e4m3fn code"))
-    })
-}
-
-fn encode_e4m3fn_nonneg_f64(mag: f64) -> u8 {
-    if mag <= 0.0 || mag.is_nan() {
-        return 0;
-    }
-    let tbl = e4m3fn_table();
-    let idx = tbl.partition_point(|&v| v < mag);
-    if idx == 0 {
-        0
-    } else if idx >= tbl.len() {
-        (tbl.len() - 1) as u8
-    } else if (tbl[idx] - mag) < (mag - tbl[idx - 1]) {
-        idx as u8
-    } else {
-        (idx - 1) as u8
-    }
-}
-
-fn encode_e4m3fn_f64(x: f64) -> u8 {
-    let mag_code = encode_e4m3fn_nonneg_f64(x.abs());
-    if mag_code == 0 {
-        0
-    } else if x < 0.0 {
-        mag_code | 0x80
-    } else {
-        mag_code
-    }
-}
-
-fn encode_e2m1_f64(x: f64) -> u8 {
-    let ax = x.abs();
-    let best = if ax <= 0.25 {
-        0
-    } else if ax <= 0.75 {
-        1
-    } else if ax <= 1.25 {
-        2
-    } else if ax <= 1.75 {
-        3
-    } else if ax <= 2.5 {
-        4
-    } else if ax <= 3.5 {
-        5
-    } else if ax <= 5.0 {
-        6
-    } else {
-        7
-    };
-    if best == 0 || x >= 0.0 {
-        best
-    } else {
-        best | 0x08
-    }
-}
-
 fn worker_count(units: usize) -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(units.max(1))
+    let configured = infernix_core::tuning::active_tuning()
+        .tools
+        .quantize_threads as usize;
+    let base = if configured > 0 {
+        configured
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    };
+    base.min(units.max(1)).max(1)
 }
 
 fn quantize_fp8_row(vals: &[f32], n: u64, k: u64) -> Result<Vec<u8>, String> {
@@ -208,10 +152,11 @@ fn quantize_fp8_row(vals: &[f32], n: u64, k: u64) -> Result<Vec<u8>, String> {
                         f32_to_bf16_bits(raw_scale).min(0x7F7F)
                     };
                     s_row.copy_from_slice(&s_bits.to_le_bytes());
-                    let scale = f64::from(bf16_bits_to_f32(s_bits));
+                    let scale = bf16_bits_to_f32(s_bits);
                     if scale > 0.0 {
+                        let inv_scale = 1.0_f32 / scale;
                         for (dst, &v) in c_row.iter_mut().zip(row.iter()) {
-                            *dst = encode_e4m3fn_f64(f64::from(v) / scale);
+                            *dst = f32_to_e4m3fn_u8(v * inv_scale);
                         }
                     }
                 }
@@ -330,28 +275,25 @@ fn quantize_nvfp4(vals: &[f32], n: u64, k: u64) -> Result<Vec<u8>, String> {
                         let c0 = g * 16;
                         let g_max = row[c0..c0 + 16]
                             .iter()
-                            .map(|v| f64::from(v.abs()))
-                            .fold(0.0_f64, f64::max);
+                            .map(|v| v.abs())
+                            .fold(0.0_f32, f32::max);
                         let raw_scale = if g_max == 0.0 {
                             0.0
                         } else {
-                            g_max / (6.0 * f64::from(coeff))
+                            g_max / (6.0 * coeff)
                         };
-                        let s_byte = encode_e4m3fn_nonneg_f64(raw_scale);
+                        let s_byte = f32_abs_to_e4m3fn_u8(raw_scale);
                         let s_off = (rt * k_tiles + (g >> 2)) * 512 + swiz_row + (g & 3);
                         s_blk[s_off] = s_byte;
-                        let s_val = decode_e4m3fn_f64(s_byte).unwrap_or(0.0) * f64::from(coeff);
+                        let s_val = (decode_e4m3fn_f64(s_byte).unwrap_or(0.0) as f32) * coeff;
                         if s_val == 0.0 {
                             continue;
                         }
-                        for elem in 0..16 {
-                            let nib = encode_e2m1_f64(f64::from(row[c0 + elem]) / s_val);
-                            let byte_idx = (c0 + elem) / 2;
-                            if (c0 + elem).is_multiple_of(2) {
-                                c_row[byte_idx] |= nib;
-                            } else {
-                                c_row[byte_idx] |= nib << 4;
-                            }
+                        let inv_s = 1.0_f32 / s_val;
+                        for pair in 0..8 {
+                            let lo = f32_to_e2m1_nibble(row[c0 + pair * 2] * inv_s);
+                            let hi = f32_to_e2m1_nibble(row[c0 + pair * 2 + 1] * inv_s);
+                            c_row[c0 / 2 + pair] = lo | (hi << 4);
                         }
                     }
                 }

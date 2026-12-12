@@ -9,11 +9,13 @@ import re
 import shutil
 import sys
 
+from launch_tuning import SCRIPTS_TUNING
+
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 BLOCKS = (" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█")
 SPARKS = ("▁", "▂", "▃", "▄", "▅", "▆", "▇", "█")
 SPINNERS = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
-BOX_W = 96
+BOX_W = SCRIPTS_TUNING.tui_max_box_width
 
 PAL_CYBER = ((56, 189, 248), (129, 140, 248), (236, 72, 153))
 PAL_EMERALD = ((16, 185, 129), (45, 212, 191), (56, 189, 248))

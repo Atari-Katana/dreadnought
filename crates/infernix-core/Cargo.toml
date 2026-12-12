@@ -12,5 +12,8 @@ half = { workspace = true }
 libc = { workspace = true }
 libloading = { workspace = true }
 parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+toml = { workspace = true }
 xxhash-rust = { workspace = true }

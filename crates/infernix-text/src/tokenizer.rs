@@ -90,6 +90,7 @@ pub struct Tokenizer {
     special_flags: Vec<bool>,
     token_to_id: HashMap<String, i32>,
     bytes_to_id: HashMap<Vec<u8>, i32>,
+    byte_to_id: [Option<i32>; 256],
     merges: BpeMergeTable,
     added_tokens: Vec<AddedToken>,
     added_by_content: BTreeMap<String, usize>,
@@ -116,6 +117,11 @@ impl Tokenizer {
         let split_regex = Regex::new(pat)
             .map_err(|e| TextError::InvalidTokenizer(format!("split regex compile error: {e}")))?;
 
+        let mut byte_to_id = [None; 256];
+        for b in 0u8..=255 {
+            byte_to_id[b as usize] = parsed.bytes_to_id.get(&[b][..]).copied();
+        }
+
         Ok(Self {
             pipeline,
             ignore_merges: pipeline != TokenizerPipeline::Qwen,
@@ -123,6 +129,7 @@ impl Tokenizer {
             special_flags: parsed.special_flags,
             token_to_id: parsed.token_to_id,
             bytes_to_id: parsed.bytes_to_id,
+            byte_to_id,
             merges: parsed.merges,
             added_tokens: parsed.added_tokens,
             added_by_content: parsed.added_by_content,
@@ -166,6 +173,7 @@ impl Tokenizer {
             vec![Segment::Plain(text)]
         };
 
+        let mut work = Vec::with_capacity(64);
         for seg in segments {
             match seg {
                 Segment::Added(id) => {
@@ -178,7 +186,7 @@ impl Tokenizer {
                 }
                 Segment::Plain(chunk) => {
                     let norm_owned: String;
-                    let src = if self.pipeline == TokenizerPipeline::Qwen {
+                    let src = if self.pipeline == TokenizerPipeline::Qwen && !chunk.is_ascii() {
                         norm_owned = chunk.nfc().collect();
                         norm_owned.as_str()
                     } else {
@@ -188,7 +196,12 @@ impl Tokenizer {
                         let m = m_res.map_err(|e| {
                             TextError::InvalidTokenizer(format!("regex match error: {e}"))
                         })?;
-                        self.encode_bpe_piece(m.as_str().as_bytes(), &mut out, opts.max_tokens)?;
+                        self.encode_bpe_piece(
+                            m.as_str().as_bytes(),
+                            &mut out,
+                            opts.max_tokens,
+                            &mut work,
+                        )?;
                     }
                 }
             }
@@ -201,6 +214,7 @@ impl Tokenizer {
         raw: &[u8],
         out: &mut Vec<i32>,
         max_tokens: usize,
+        work: &mut Vec<i32>,
     ) -> TextResult<()> {
         if raw.is_empty() {
             return Ok(());
@@ -217,10 +231,10 @@ impl Tokenizer {
             return Ok(());
         }
 
-        let mut work: Vec<i32> = Vec::with_capacity(raw.len());
+        work.clear();
         for &b in raw {
-            let single = [b];
-            let id = self.bytes_to_id.get(&single[..]).copied().ok_or_else(|| {
+            let id = self.byte_to_id[b as usize].ok_or_else(|| {
+                let single = [b];
                 TextError::InvalidTokenizer(format!(
                     "byte 0x{b:02X} ('{}') missing from ByteLevel vocab",
                     bytes_to_unicode_string(&single)
@@ -243,18 +257,21 @@ impl Tokenizer {
             };
             let left_orig = work[idx];
             let right_orig = work[idx + 1];
-            let mut next = Vec::with_capacity(work.len());
-            let mut i = 0usize;
-            while i < work.len() {
-                if i + 1 < work.len() && work[i] == left_orig && work[i + 1] == right_orig {
-                    next.push(merged);
-                    i += 2;
+            let mut write = 0usize;
+            let mut read = 0usize;
+            let len = work.len();
+            while read < len {
+                if read + 1 < len && work[read] == left_orig && work[read + 1] == right_orig {
+                    work[write] = merged;
+                    write += 1;
+                    read += 2;
                 } else {
-                    next.push(work[i]);
-                    i += 1;
+                    work[write] = work[read];
+                    write += 1;
+                    read += 1;
                 }
             }
-            work = next;
+            work.truncate(write);
         }
 
         if out.len() + work.len() > max_tokens {
@@ -262,7 +279,7 @@ impl Tokenizer {
                 "encode max_tokens exceeded".into(),
             ));
         }
-        out.extend_from_slice(&work);
+        out.extend_from_slice(work);
         Ok(())
     }
 

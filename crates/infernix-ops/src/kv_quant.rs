@@ -6,27 +6,43 @@ use std::sync::OnceLock;
 
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
 use infernix_core::kv_format::{KvCacheStorage, paged_kv_storage_layout};
+use infernix_core::tuning::with_active_tuning;
 
 use crate::error::{OpsError, OpsResult};
 use crate::kernel_cache::{KernelCache, grid_1d};
+pub use crate::kv_quant_dev::{
+    kv_cache_append_quant_pos_dev, paged_softmax_attention_quant_pos_dev,
+    paged_softmax_attention_quant_splitk_pos_dev,
+};
+pub use crate::kv_quant_splitk::paged_softmax_attention_quant_splitk;
 
 const VQ2_TABLES_CUH: &str = include_str!("../kernels/kv_cache_vq2_tables.cuh");
 const CODECS_CUH: &str = include_str!("../kernels/kv_cache_codecs.cuh");
+const FAST_CUH: &str = include_str!("../kernels/kv_cache_fast.cuh");
 const KERNEL_CU: &str = include_str!("../kernels/kv_cache_quant.cu");
-const MOD_NAME: &str = "kv_cache_quant.cu";
-const BLOCK: u32 = 256;
-const WARPS_PER_BLOCK: usize = (BLOCK / 32) as usize;
+const SPLITK_CUH: &str = include_str!("../kernels/kv_cache_splitk.cuh");
+pub(crate) const MOD_NAME: &str = "kv_cache_quant.cu";
 
-fn combined_kernel_source() -> &'static str {
+pub(crate) fn combined_kernel_source() -> &'static str {
     static SRC: OnceLock<String> = OnceLock::new();
     SRC.get_or_init(|| {
-        let mut s =
-            String::with_capacity(VQ2_TABLES_CUH.len() + CODECS_CUH.len() + KERNEL_CU.len() + 4);
+        let mut s = String::with_capacity(
+            VQ2_TABLES_CUH.len()
+                + CODECS_CUH.len()
+                + FAST_CUH.len()
+                + KERNEL_CU.len()
+                + SPLITK_CUH.len()
+                + 8,
+        );
         s.push_str(VQ2_TABLES_CUH);
         s.push('\n');
         s.push_str(CODECS_CUH);
         s.push('\n');
+        s.push_str(FAST_CUH);
+        s.push('\n');
         s.push_str(KERNEL_CU);
+        s.push('\n');
+        s.push_str(SPLITK_CUH);
         s
     })
 }
@@ -44,7 +60,7 @@ pub struct PagedKvPlanes {
     pub v_scale: CUdeviceptr,
 }
 
-fn validate_planes(
+pub(crate) fn validate_planes(
     storage: KvCacheStorage,
     head_dim: usize,
     planes: &PagedKvPlanes,
@@ -87,6 +103,39 @@ pub fn kv_cache_append_quant(
     n_kv_heads: usize,
     head_dim: usize,
 ) -> OpsResult<()> {
+    kv_cache_append_quant_impl(
+        cache,
+        ctx,
+        stream,
+        storage,
+        k_in,
+        v_in,
+        planes,
+        page_table_i32,
+        start_pos,
+        0,
+        tokens,
+        n_kv_heads,
+        head_dim,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn kv_cache_append_quant_impl(
+    cache: &KernelCache,
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    storage: KvCacheStorage,
+    k_in: CUdeviceptr,
+    v_in: CUdeviceptr,
+    planes: PagedKvPlanes,
+    page_table_i32: CUdeviceptr,
+    start_pos: usize,
+    pos_ptr: CUdeviceptr,
+    tokens: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+) -> OpsResult<()> {
     if tokens == 0 || n_kv_heads == 0 || head_dim == 0 || head_dim > 256 {
         return Err(OpsError::InvalidShape(format!(
             "kv_cache_append_quant invalid shape tokens={tokens} kv_heads={n_kv_heads} head_dim={head_dim}"
@@ -109,23 +158,29 @@ pub fn kv_cache_append_quant(
     let mut hd_u32 = head_dim as u32;
     let mut st_u32 = u32::from(storage as u8);
 
+    let block = with_active_tuning(|t| t.ops.kv_quant_block_threads);
+    let warps = (block / 32).max(1) as usize;
     let total_units = tokens
         .checked_mul(n_kv_heads)
         .ok_or_else(|| OpsError::InvalidShape("kv_cache_append_quant unit overflow".into()))?;
-    let grid_x = u32::try_from(total_units.div_ceil(WARPS_PER_BLOCK).max(1))
+    let grid_x = u32::try_from(total_units.div_ceil(warps).max(1))
         .map_err(|_| OpsError::InvalidShape("kv_cache_append_quant grid overflow".into()))?;
 
-    let module = cache.get_or_compile(ctx, MOD_NAME, combined_kernel_source())?;
+    let module =
+        cache.get_or_compile_with(ctx, MOD_NAME, combined_kernel_source(), 1, false, || {
+            vec![format!("-DKV_QUANT_WARPS={warps}u")]
+        })?;
     let func = module.function("kv_cache_append_quant_kernel")?;
     let (mut pki, mut pvi) = (k_in, v_in);
-    let (mut pkd, mut pvd, mut pks, mut pvs, mut ppt) = (
+    let (mut pkd, mut pvd, mut pks, mut pvs, mut ppt, mut ppos) = (
         planes.k_data,
         planes.v_data,
         planes.k_scale,
         planes.v_scale,
         page_table_i32,
+        pos_ptr,
     );
-    let mut params: [*mut c_void; 12] = [
+    let mut params: [*mut c_void; 13] = [
         (&mut pki as *mut CUdeviceptr).cast(),
         (&mut pvi as *mut CUdeviceptr).cast(),
         (&mut pkd as *mut CUdeviceptr).cast(),
@@ -138,9 +193,10 @@ pub fn kv_cache_append_quant(
         (&mut nkv_u32 as *mut u32).cast(),
         (&mut hd_u32 as *mut u32).cast(),
         (&mut st_u32 as *mut u32).cast(),
+        (&mut ppos as *mut CUdeviceptr).cast(),
     ];
     // SAFETY: Caller provides valid BF16 `[tokens, n_kv_heads, head_dim]` inputs and paged planes.
-    unsafe { func.launch([grid_x, 1, 1], [BLOCK, 1, 1], 0, stream, &mut params) }?;
+    unsafe { func.launch([grid_x, 1, 1], [block, 1, 1], 0, stream, &mut params) }?;
     Ok(())
 }
 
@@ -158,6 +214,47 @@ pub fn paged_softmax_attention_quant(
     out: CUdeviceptr,
     q_tokens: usize,
     past_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    sliding_window: usize,
+    sink_logits: Option<CUdeviceptr>,
+) -> OpsResult<()> {
+    paged_softmax_attention_quant_impl(
+        cache,
+        ctx,
+        stream,
+        storage,
+        q,
+        planes,
+        page_table_i32,
+        out,
+        q_tokens,
+        past_len,
+        0,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        scale,
+        sliding_window,
+        sink_logits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paged_softmax_attention_quant_impl(
+    cache: &KernelCache,
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    storage: KvCacheStorage,
+    q: CUdeviceptr,
+    planes: PagedKvPlanes,
+    page_table_i32: CUdeviceptr,
+    out: CUdeviceptr,
+    q_tokens: usize,
+    past_len: usize,
+    pos_ptr: CUdeviceptr,
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
@@ -201,9 +298,14 @@ pub fn paged_softmax_attention_quant(
             OpsError::InvalidShape("paged_softmax_attention_quant thread overflow".into())
         })?;
 
-    let module = cache.get_or_compile(ctx, MOD_NAME, combined_kernel_source())?;
+    let block = with_active_tuning(|t| t.ops.kv_quant_block_threads);
+    let warps = (block / 32).max(1);
+    let module =
+        cache.get_or_compile_with(ctx, MOD_NAME, combined_kernel_source(), 1, false, || {
+            vec![format!("-DKV_QUANT_WARPS={warps}u")]
+        })?;
     let func = module.function("paged_softmax_attention_quant_kernel")?;
-    let (mut pq, mut pkd, mut pvd, mut pks, mut pvs, mut ppt, mut psink, mut po) = (
+    let (mut pq, mut pkd, mut pvd, mut pks, mut pvs, mut ppt, mut psink, mut po, mut ppos) = (
         q,
         planes.k_data,
         planes.v_data,
@@ -212,8 +314,9 @@ pub fn paged_softmax_attention_quant(
         page_table_i32,
         sink_logits.unwrap_or(0),
         out,
+        pos_ptr,
     );
-    let mut params: [*mut c_void; 16] = [
+    let mut params: [*mut c_void; 17] = [
         (&mut pq as *mut CUdeviceptr).cast(),
         (&mut pkd as *mut CUdeviceptr).cast(),
         (&mut pvd as *mut CUdeviceptr).cast(),
@@ -230,12 +333,13 @@ pub fn paged_softmax_attention_quant(
         (&mut sc as *mut f32).cast(),
         (&mut sw_u32 as *mut u32).cast(),
         (&mut st_u32 as *mut u32).cast(),
+        (&mut ppos as *mut CUdeviceptr).cast(),
     ];
     // SAFETY: Caller supplies valid Q/out BF16 buffers and populated quantized KV planes.
     unsafe {
         func.launch(
-            [grid_1d(threads, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(threads, block), 1, 1],
+            [block, 1, 1],
             0,
             stream,
             &mut params,

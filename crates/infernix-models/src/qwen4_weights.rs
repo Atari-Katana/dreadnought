@@ -1,10 +1,16 @@
 //! Logical parameter bindings for Qwen4 models (`src/models/qwen4/weights.h`).
 
 use infernix_artifact::schema::Directory;
+use infernix_core::cuda::DeviceBuffer;
 use infernix_core::weight::QType;
+use infernix_ops::elementwise::embed_gather_bf16;
+use infernix_ops::norm_rope::RmsEpilogue;
+use infernix_ops::stream_mix::broadcast_streams_bf16;
 
 use crate::error::ModelResult;
 use crate::gdn_layer::GdnWeights;
+use crate::gpu_exec::GpuExec;
+use crate::kv_state::PagedKvLayer;
 use crate::moe_dispatch::{ExpertWeights, SharedMoeBranch};
 use crate::qwen4_config::{MixerKind, Qwen4Config};
 use crate::weights_loader::{ArtifactWeightStore, DeviceWeight};
@@ -243,4 +249,104 @@ pub fn bind_qwen4_weights(
         output_head,
         layers,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_qsa_attention(
+    ex: GpuExec<'_>,
+    cfg: &Qwen4Config,
+    w: &QsaAttentionWeights,
+    kv: &mut PagedKvLayer,
+    x_in: &DeviceBuffer,
+    pos1: &DeviceBuffer,
+    past_len: usize,
+    t: usize,
+    out: &DeviceBuffer,
+) -> ModelResult<()> {
+    let (a, r) = (cfg.attention, &cfg.rope);
+    let (nh, nkv, hd) = (a.heads as usize, a.kv_heads as usize, a.head_dim as usize);
+    let (qw, kw) = (nh * hd, nkv * hd);
+    let (q, k, gate, v, attn) = (
+        ex.alloc_bf16(t * qw)?,
+        ex.alloc_bf16(t * kw)?,
+        ex.alloc_bf16(t * qw)?,
+        ex.alloc_bf16(t * kw)?,
+        ex.alloc_bf16(t * qw)?,
+    );
+    for (wt, dst) in [
+        (&w.query, &q),
+        (&w.key, &k),
+        (&w.gate, &gate),
+        (&w.value, &v),
+    ] {
+        ex.project(wt, x_in, t, dst)?;
+    }
+    for (buf, wt, rows) in [(&q, &w.query_norm, t * nh), (&k, &w.key_norm, t * nkv)] {
+        ex.rmsnorm(
+            buf,
+            wt.direct_ptr()?,
+            buf,
+            rows,
+            hd,
+            cfg.rms_norm_eps,
+            RmsEpilogue::Offset,
+        )?;
+    }
+    ex.apply_rope(
+        pos1,
+        None,
+        &q,
+        &k,
+        t,
+        nh,
+        nkv,
+        hd,
+        r.rotary_dim as usize,
+        r.theta,
+        r.mrope_section,
+    )?;
+    kv.append_and_attend(
+        ex.cache,
+        ex.ctx,
+        ex.stream,
+        q.as_device_ptr(),
+        k.as_device_ptr(),
+        v.as_device_ptr(),
+        attn.as_device_ptr(),
+        past_len,
+        t,
+        nh,
+        1.0 / (hd as f32).sqrt(),
+        0,
+        None,
+    )?;
+    ex.sigmoid_mul(&attn, &gate, &attn, t * qw)?;
+    ex.project(&w.output, &attn, t, out)?;
+    Ok(())
+}
+
+pub(crate) fn gather_emb_q4(
+    ex: GpuExec<'_>,
+    tbl: &DeviceWeight,
+    ids: &DeviceBuffer,
+    out: &DeviceBuffer,
+    d: [usize; 3],
+) -> ModelResult<()> {
+    let (p, i, o) = (tbl.direct_ptr()?, ids.as_device_ptr(), out.as_device_ptr());
+    Ok(embed_gather_bf16(
+        ex.cache, ex.ctx, ex.stream, p, i, o, d[0], d[1], d[2],
+    )?)
+}
+
+pub(crate) fn bcast_streams_q4(
+    ex: GpuExec<'_>,
+    y: &DeviceBuffer,
+    inj: &DeviceBuffer,
+    st: &DeviceBuffer,
+    d: [usize; 3],
+) -> ModelResult<()> {
+    let (yp, ip, sp) = (y.as_device_ptr(), inj.as_device_ptr(), st.as_device_ptr());
+    Ok(broadcast_streams_bf16(
+        ex.cache, ex.ctx, ex.stream, yp, ip, sp, d[0], d[1], d[2],
+    )?)
 }

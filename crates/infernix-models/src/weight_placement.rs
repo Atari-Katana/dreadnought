@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use infernix_artifact::formats::{parse_format_name, parse_layout_name};
 use infernix_artifact::schema::{ArtifactObject, Directory};
-use infernix_core::cuda::{CudaContext, CudaStream, DeviceBuffer};
+use infernix_core::cuda::{CudaContext, CudaStream, DeviceBuffer, PinnedHostBuffer};
+use infernix_core::tuning::active_tuning;
 use infernix_core::weight::{QType, QuantLayout};
 use infernix_ops::KernelCache;
 use infernix_ops::elementwise::embed_gather_bf16;
@@ -12,9 +13,6 @@ use infernix_ops::elementwise::embed_gather_bf16;
 use crate::error::{ModelError, ModelResult};
 use crate::forward_scratch::ForwardScratch;
 use crate::weights_loader::{DeviceWeight, DeviceWeightBacking};
-
-/// Headroom reserved on device before falling back to host-resident embeddings (1 GiB).
-const VRAM_EMBED_HEADROOM_BYTES: u64 = 1u64 << 30;
 
 /// Summary of tensor memory placement across GPU device VRAM and host RAM.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,14 +77,15 @@ pub fn plan_text_weight_placement(
         other_device_bytes = other_device_bytes.saturating_add(t.bytes);
     }
 
+    let models = &active_tuning().models;
     let host_embedding = if tied || embed_bytes == 0 {
         false
-    } else if force_embedding_host {
+    } else if force_embedding_host || models.force_embedding_host {
         true
     } else {
         other_device_bytes
             .saturating_add(embed_bytes)
-            .saturating_add(VRAM_EMBED_HEADROOM_BYTES)
+            .saturating_add(models.vram_embed_headroom_bytes)
             > device_free
             && other_device_bytes < device_free
     };
@@ -107,6 +106,54 @@ pub fn plan_text_weight_placement(
         } else {
             None
         },
+    }
+}
+
+/// Gathers `tokens` into `[tokens.len(), hidden]` BF16 on GPU using reusable pinned host staging.
+#[allow(clippy::too_many_arguments)]
+pub fn gather_embeddings_bf16_async(
+    cache: &KernelCache,
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    weight: &DeviceWeight,
+    tokens: &[i32],
+    tok_i32_buf: &mut DeviceBuffer,
+    pinned_tok: &mut PinnedHostBuffer,
+    pinned_embed: &mut PinnedHostBuffer,
+    dst_bf16: &mut DeviceBuffer,
+    hidden: usize,
+    vocab: usize,
+) -> ModelResult<()> {
+    match &weight.backing {
+        DeviceWeightBacking::Direct { device_ptr, .. } => {
+            ForwardScratch::upload_i32_async(tok_i32_buf, pinned_tok, ctx, stream, tokens)?;
+            embed_gather_bf16(
+                cache,
+                ctx,
+                stream,
+                *device_ptr,
+                tok_i32_buf.as_device_ptr(),
+                dst_bf16.as_device_ptr(),
+                tokens.len(),
+                hidden,
+                vocab,
+            )?;
+            Ok(())
+        }
+        DeviceWeightBacking::HostBf16 { host_bytes, .. } => gather_host_bf16_async(
+            ctx,
+            stream,
+            host_bytes,
+            tokens,
+            pinned_embed,
+            dst_bf16,
+            hidden,
+            vocab,
+        ),
+        DeviceWeightBacking::QuantizedRowSlice { .. } => Err(ModelError::ShapeMismatch {
+            name: weight.name.clone(),
+            detail: "embedding table cannot be a quantized row slice".into(),
+        }),
     }
 }
 
@@ -147,6 +194,52 @@ pub fn gather_embeddings_bf16(
             detail: "embedding table cannot be a quantized row slice".into(),
         }),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_host_bf16_async(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    host_bytes: &Arc<Vec<u8>>,
+    tokens: &[i32],
+    pinned_embed: &mut PinnedHostBuffer,
+    dst_bf16: &mut DeviceBuffer,
+    hidden: usize,
+    vocab: usize,
+) -> ModelResult<()> {
+    let row_bytes = hidden
+        .checked_mul(2)
+        .ok_or_else(|| ModelError::InvalidInput("embedding row byte size overflow".into()))?;
+    let total_bytes = tokens
+        .len()
+        .checked_mul(row_bytes)
+        .ok_or_else(|| ModelError::InvalidInput("embedding gather buffer overflow".into()))?;
+    if total_bytes == 0 {
+        return Ok(());
+    }
+    ForwardScratch::ensure_pinned_on_stream(
+        pinned_embed,
+        ctx,
+        &crate::forward_scratch::CudaContextStreamRef(stream),
+        total_bytes,
+    )?;
+    let gathered = &mut pinned_embed.as_mut_slice()[..total_bytes];
+    for (i, &tok) in tokens.iter().enumerate() {
+        let dst_off = i * row_bytes;
+        if tok >= 0 && (tok as usize) < vocab {
+            let src_off = (tok as usize) * row_bytes;
+            let src_end = src_off + row_bytes;
+            if src_end <= host_bytes.len() {
+                gathered[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&host_bytes[src_off..src_end]);
+                continue;
+            }
+        }
+        gathered[dst_off..dst_off + row_bytes].fill(0);
+    }
+    // SAFETY: `pinned_embed` is page-locked and prior stream work completed before step start.
+    unsafe { dst_bf16.copy_from_host_async(gathered, stream)? };
+    Ok(())
 }
 
 fn gather_host_bf16_to_device(

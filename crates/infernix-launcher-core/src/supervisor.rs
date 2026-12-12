@@ -82,6 +82,7 @@ impl Supervisor {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_model(
         &self,
         serve_exe: &Path,
@@ -89,9 +90,10 @@ impl Supervisor {
         artifact: &ArtifactEntry,
         requested_port: u16,
         load_timeout_s: u32,
+        stop_timeout_s: u32,
         persist_prefix_dir: Option<&Path>,
     ) -> LauncherResult<InstanceSnapshot> {
-        self.stop_model(10).await;
+        self.stop_model(stop_timeout_s).await;
 
         let port = if requested_port == 0 {
             pick_free_port()?
@@ -263,16 +265,17 @@ impl Supervisor {
     }
 
     pub fn can_restart_and_record(&self) -> bool {
+        let lt = &infernix_core::tuning::active_tuning().launcher;
         let now = Instant::now();
         let mut g = self.restart_times.lock().unwrap();
         while let Some(&front) = g.front() {
-            if now.duration_since(front) > Duration::from_secs(15 * 60) {
+            if now.duration_since(front) > Duration::from_secs(lt.crash_loop_window_secs) {
                 g.pop_front();
             } else {
                 break;
             }
         }
-        if g.len() >= 3 {
+        if g.len() >= lt.crash_loop_max_restarts {
             self.snapshot.lock().unwrap().restarts_in_window = g.len() as u32;
             return false;
         }
@@ -298,7 +301,11 @@ fn spawn_log_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
             *seq_g += 1;
             drop(seq_g);
             let mut g = logs.lock().unwrap();
-            if g.len() >= 2000 {
+            let cap = infernix_core::tuning::active_tuning()
+                .launcher
+                .child_logs_cap
+                .max(1);
+            while g.len() >= cap {
                 g.pop_front();
             }
             g.push_back(LogLine {

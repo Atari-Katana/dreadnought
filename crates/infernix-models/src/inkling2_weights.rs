@@ -1,9 +1,14 @@
 //! Logical parameter bindings for Inkling 2 Loop models (`src/models/inkling2/weights.h`).
 
+use half::bf16;
 use infernix_artifact::schema::Directory;
+use infernix_core::cuda::DeviceBuffer;
 use infernix_core::weight::QType;
+use infernix_ops::norm_rope::RmsEpilogue;
+use infernix_ops::stream_mix::gated_blend_bf16;
 
 use crate::error::ModelResult;
+use crate::gpu_exec::GpuExec;
 use crate::inkling2_config::{AttentionKind, TextConfig};
 use crate::moe_dispatch::ExpertWeights;
 use crate::weights_loader::{ArtifactWeightStore, DeviceWeight};
@@ -136,4 +141,70 @@ pub fn bind_inkling2_weights(
         output_head,
         layers,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_message_gate(
+    ex: GpuExec<'_>,
+    gate: &MessageGateWeights,
+    x: &DeviceBuffer,
+    msg: &DeviceBuffer,
+    out: &DeviceBuffer,
+    t: usize,
+    h: usize,
+    rank: usize,
+    eps: f32,
+) -> ModelResult<()> {
+    let ones = vec![bf16::from_f32(1.0).to_bits(); h];
+    let ones_raw: Vec<u8> = ones.iter().flat_map(|b| b.to_le_bytes()).collect();
+    let mut ones_dev = DeviceBuffer::alloc(ex.ctx, ones_raw.len())?;
+    ones_dev.copy_from_host(&ones_raw)?;
+
+    let (xn, mn, cat) = (
+        ex.alloc_bf16(t * h)?,
+        ex.alloc_bf16(t * h)?,
+        ex.alloc_bf16(t * 2 * h)?,
+    );
+    ex.rmsnorm(
+        x,
+        ones_dev.as_device_ptr(),
+        &xn,
+        t,
+        h,
+        eps,
+        RmsEpilogue::Plain,
+    )?;
+    ex.rmsnorm(
+        msg,
+        ones_dev.as_device_ptr(),
+        &mn,
+        t,
+        h,
+        eps,
+        RmsEpilogue::Plain,
+    )?;
+    ex.scatter_2d(&xn, &cat, t, h, 2 * h, 0)?;
+    ex.scatter_2d(&mn, &cat, t, h, 2 * h, h)?;
+
+    let (z, f_buf, g_buf) = (
+        ex.alloc_bf16(t * rank)?,
+        ex.alloc_bf16(t * h)?,
+        ex.alloc_bf16(t * h)?,
+    );
+    ex.project(&gate.down, &cat, t, &z)?;
+    ex.project(&gate.forget, &z, t, &f_buf)?;
+    ex.project(&gate.gain, &z, t, &g_buf)?;
+    gated_blend_bf16(
+        ex.cache,
+        ex.ctx,
+        ex.stream,
+        x.as_device_ptr(),
+        msg.as_device_ptr(),
+        f_buf.as_device_ptr(),
+        g_buf.as_device_ptr(),
+        out.as_device_ptr(),
+        t * h,
+    )?;
+    ex.stream.synchronize()?;
+    Ok(())
 }

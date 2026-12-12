@@ -1,67 +1,30 @@
 //! Per-lane GPU execution state: initialization with prefix cache restore, chunked prefill,
 //! plain decode, N-gram speculative verify + GDN/KV rollback, grammar masking, and token commit.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 use infernix_core::cuda::{CudaContext, CudaStream};
+use infernix_models::gdn_layer::GdnDeviceBackup;
 use infernix_text::grammar::GrammarSession;
 use infernix_text::tokenizer::Tokenizer;
 
+pub use crate::engine::{
+    CompletionTx, LogitsJob, LogitsTx, QueuedGeneration, ScoreJob, ScoreTx, TokenCallback,
+    WorkerQueue, WorkerShared,
+};
+
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::model_program::{HostStateSnapshot, LaneState, LoadedModel};
+use crate::model_snapshot::{count_commit_until_stop, stop_triggered};
 use crate::prefix_index::{PrefixCacheIndex, SnapshotRef};
-use crate::sampling::sample_next_token;
+use crate::sampling::{can_gpu_sample, sample_next_token};
 use crate::scheduler::{RequestSlotState, ScheduledRequest};
 use crate::speculative::{
     DraftCalibration, NgramProposer, calibrated_neural_steps, verify_draft_chain,
 };
-use crate::types::{
-    GenerationRequest, GenerationResult, GenerationTokenEvent, RuntimeStats, ScoreResult,
-    SlotSnapshot,
-};
-
-pub type TokenCallback = Box<dyn FnMut(GenerationTokenEvent) + Send>;
-pub type CompletionTx = std::sync::mpsc::Sender<RuntimeResult<GenerationResult>>;
-pub type ScoreTx = std::sync::mpsc::Sender<RuntimeResult<ScoreResult>>;
-pub type LogitsTx = std::sync::mpsc::Sender<RuntimeResult<Vec<f32>>>;
-
-pub struct QueuedGeneration {
-    pub id: u64,
-    pub admission_bypasses: u32,
-    pub req: GenerationRequest,
-    pub cancelled: Arc<AtomicBool>,
-    pub on_token: Option<TokenCallback>,
-    pub done_tx: CompletionTx,
-}
-
-pub struct ScoreJob {
-    pub tokens: Vec<i32>,
-    pub first_target: usize,
-    pub apply_ablate: bool,
-    pub done_tx: ScoreTx,
-}
-
-pub struct LogitsJob {
-    pub tokens: Vec<i32>,
-    pub apply_ablate: bool,
-    pub done_tx: LogitsTx,
-}
-
-pub struct WorkerQueue {
-    pub stopping: bool,
-    pub fresh: VecDeque<QueuedGeneration>,
-    pub score_jobs: VecDeque<ScoreJob>,
-    pub logits_jobs: VecDeque<LogitsJob>,
-}
-
-pub struct WorkerShared {
-    pub queue: Mutex<WorkerQueue>,
-    pub cv: Condvar,
-    pub stats: Mutex<RuntimeStats>,
-    pub slots_snapshot: Mutex<Vec<SlotSnapshot>>,
-}
+use crate::types::{GenerationRequest, GenerationTokenEvent, RuntimeStats};
 
 pub struct ActiveLane {
     pub sched: ScheduledRequest,
@@ -74,11 +37,15 @@ pub struct ActiveLane {
     pub prefill_cursor: usize,
     pub cached_prefix_tokens: u32,
     pub pending_logits: Option<Vec<f32>>,
+    pub pending_gpu_tok: Option<(i32, f32)>,
     pub generated: Vec<i32>,
+    pub full_hist: Vec<i32>,
     pub logprobs: Vec<f32>,
     pub spec_proposed: u32,
     pub spec_accepted: u32,
     pub pinned_snap: Option<SnapshotRef>,
+    pub gdn_backup: Option<GdnDeviceBackup>,
+    pub mask_scratch: Vec<u32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -93,11 +60,14 @@ pub fn init_active_lane(
     stream: &CudaStream,
     model: &LoadedModel,
     max_seq: usize,
+    lane_pool: &mut Vec<LaneState>,
     prefix_index: &mut PrefixCacheIndex,
     snapshots: &HashMap<SnapshotRef, HostStateSnapshot>,
     stats: &Mutex<RuntimeStats>,
 ) -> Result<ActiveLane, (CompletionTx, RuntimeError)> {
-    let needed_seq = req.prompt_tokens.len() + req.max_tokens as usize + 8;
+    let rt = &infernix_core::tuning::active_tuning().runtime;
+    let needed_seq =
+        req.prompt_tokens.len() + req.max_tokens as usize + rt.lane_admission_slack_tokens;
     if needed_seq > max_seq {
         return Err((
             done_tx,
@@ -106,14 +76,22 @@ pub fn init_active_lane(
             )),
         ));
     }
-    let mut lane_state = match model.new_state(ctx, max_seq) {
-        Ok(s) => s,
-        Err(e) => return Err((done_tx, e)),
+    let mut lane_state = match lane_pool.pop() {
+        Some(mut reused) => {
+            if let Err(e) = reused.reset_for_reuse(stream) {
+                return Err((done_tx, e));
+            }
+            reused
+        }
+        None => match model.new_state(ctx, max_seq) {
+            Ok(s) => s,
+            Err(e) => return Err((done_tx, e)),
+        },
     };
     let mut cached_prefix = 0usize;
     let mut pinned_snap = None;
     if req.allow_prefix_reuse
-        && req.prompt_tokens.len() >= 2
+        && req.prompt_tokens.len() >= rt.prefix_min_tokens.max(2)
         && let Ok(matched) = prefix_index.match_prefix(&req.prompt_tokens, &[])
     {
         let choice = prefix_index.choose_admission(&matched, req.prompt_tokens.len() as u32);
@@ -164,6 +142,7 @@ pub fn init_active_lane(
         recovery_pending: false,
         licensed_remaining: req.max_tokens,
     };
+    let full_hist = req.prompt_tokens.clone();
     Ok(ActiveLane {
         sched,
         req,
@@ -175,11 +154,15 @@ pub fn init_active_lane(
         prefill_cursor: cached_prefix,
         cached_prefix_tokens: cached_prefix as u32,
         pending_logits: None,
+        pending_gpu_tok: None,
         generated: Vec::new(),
+        full_hist,
         logprobs: Vec::new(),
         spec_proposed: 0,
         spec_accepted: 0,
         pinned_snap,
+        gdn_backup: None,
+        mask_scratch: Vec::new(),
     })
 }
 
@@ -195,12 +178,33 @@ pub fn run_prefill_chunk(
     let end = (active.prefill_cursor + chunk_max.max(1)).min(active.req.prompt_tokens.len());
     let chunk = &active.req.prompt_tokens[active.prefill_cursor..end];
     let ablate = active.req.apply_ablate.unwrap_or(apply_ablate_default);
-    let logits = model.forward_prefill(ctx, stream, &mut active.lane_state, chunk, ablate)?;
-    let vocab = model.vocab_size();
+    let is_final = end == active.req.prompt_tokens.len();
+    if !is_final {
+        model.forward_prefill_discard(ctx, stream, &mut active.lane_state, chunk, ablate)?;
+    } else if active.req.max_tokens > 0
+        && active.grammar.is_none()
+        && can_gpu_sample(&active.req)
+        && model.supports_gpu_sample()
+    {
+        let seed = active.req.sampling.seed;
+        let tok_lp = model.forward_sample_next(
+            ctx,
+            stream,
+            &mut active.lane_state,
+            chunk,
+            ablate,
+            &active.req.sampling,
+            seed,
+        )?;
+        active.pending_gpu_tok = Some(tok_lp);
+    } else {
+        let logits = model.forward_prefill(ctx, stream, &mut active.lane_state, chunk, ablate)?;
+        let vocab = model.vocab_size();
+        active.pending_logits = Some(logits[logits.len() - vocab..].to_vec());
+    }
     active.prefill_cursor = end;
     active.sched.prefill_remaining_tokens = (active.req.prompt_tokens.len() - end) as u32;
-    if end == active.req.prompt_tokens.len() {
-        active.pending_logits = Some(logits[logits.len() - vocab..].to_vec());
+    if is_final {
         active.sched.state = if active.req.max_tokens == 0 {
             RequestSlotState::Finished
         } else {
@@ -230,11 +234,15 @@ pub fn decode_one_lane(
         return Ok(());
     }
 
-    let mut full_hist = active.req.prompt_tokens.clone();
-    full_hist.extend_from_slice(&active.generated);
+    if let Some((tok, lp)) = active.pending_gpu_tok.take() {
+        if commit_token(active, tok, lp) {
+            active.sched.state = RequestSlotState::Finished;
+        }
+        return Ok(());
+    }
 
     if active.pending_logits.is_none() {
-        let last_tok = *full_hist.last().unwrap();
+        let last_tok = *active.full_hist.last().unwrap();
         let (draft, draft_probs) = if rem_gen > 1 && active.grammar.is_none() {
             if model.drafter.is_some() {
                 let steps =
@@ -253,7 +261,7 @@ pub fn decode_one_lane(
                     (Vec::new(), None)
                 }
             } else if ngram.max_draft > 0 {
-                (ngram.propose(&full_hist, rem_gen - 1), None)
+                (ngram.propose(&active.full_hist, rem_gen - 1), None)
             } else {
                 (Vec::new(), None)
             }
@@ -261,9 +269,15 @@ pub fn decode_one_lane(
             (Vec::new(), None)
         };
         if !draft.is_empty() && active.grammar.is_none() {
-            let gdn_snap = if model.has_gdn_state() {
+            let has_gdn = model.has_gdn_state();
+            let host_snap = if has_gdn && model.drafter.is_some() {
                 Some(active.lane_state.capture_snapshot(stream)?)
             } else {
+                if has_gdn {
+                    active
+                        .lane_state
+                        .capture_gdn_backup(ctx, stream, &mut active.gdn_backup)?;
+                }
                 None
             };
             let pre_len = active.lane_state.past_len();
@@ -292,7 +306,7 @@ pub fn decode_one_lane(
                 &draft,
                 draft_probs.as_deref(),
                 &active.req.sampling,
-                &full_hist,
+                &active.full_hist,
                 seed,
                 None,
                 Some(active.req.reasoning_ban),
@@ -306,13 +320,26 @@ pub fn decode_one_lane(
             }
             let ones = vec![1.0f32; draft.len()];
             let obs_p = draft_probs.as_deref().unwrap_or(&ones);
-            calibration.observe(obs_p, draft.len(), dec.drafts_accepted, 0.2);
+            let w = infernix_core::tuning::active_tuning()
+                .runtime
+                .spec_cal_ewma_weight;
+            calibration.observe(obs_p, draft.len(), dec.drafts_accepted, w);
 
             let commit = planned_emit_count(active, &dec.accepted_tokens);
             if commit < verify_in.len() {
-                if let Some(gs) = &gdn_snap {
+                if let Some(gs) = &host_snap {
                     active.lane_state.restore_snapshot(ctx, stream, gs)?;
                     let _ = model.forward_and_ingest(
+                        ctx,
+                        stream,
+                        &mut active.lane_state,
+                        &verify_in[..commit],
+                        ablate,
+                    )?;
+                } else if let Some(backup) = &active.gdn_backup {
+                    active.lane_state.restore_gdn_backup(stream, backup)?;
+                    active.lane_state.truncate_len(pre_len);
+                    model.forward_prefill_discard(
                         ctx,
                         stream,
                         &mut active.lane_state,
@@ -351,6 +378,22 @@ pub fn decode_one_lane(
             return Ok(());
         }
 
+        if active.grammar.is_none() && can_gpu_sample(&active.req) && model.supports_gpu_sample() {
+            let seed = active.req.sampling.seed ^ (active.generated.len() as u64);
+            let (tok, lp) = model.forward_sample_next(
+                ctx,
+                stream,
+                &mut active.lane_state,
+                &[last_tok],
+                ablate,
+                &active.req.sampling,
+                seed,
+            )?;
+            if commit_token(active, tok, lp) {
+                active.sched.state = RequestSlotState::Finished;
+            }
+            return Ok(());
+        }
         let logits =
             model.forward_and_ingest(ctx, stream, &mut active.lane_state, &[last_tok], ablate)?;
         active.pending_logits = Some(logits);
@@ -358,17 +401,19 @@ pub fn decode_one_lane(
 
     let logits = active.pending_logits.take().unwrap();
     let eos_slice = &active.req.stop.eos_tokens;
-    let mask_words = active.grammar.as_ref().map(|(sess, tok)| {
-        let mut words = vec![0u32; vocab.div_ceil(32)];
-        sess.fill_token_bitmask(tok, eos_slice, &mut words);
-        words
-    });
+    let has_mask = if let Some((sess, tok)) = active.grammar.as_ref() {
+        active.mask_scratch.resize(vocab.div_ceil(32), 0);
+        sess.fill_token_bitmask(tok, eos_slice, &mut active.mask_scratch);
+        true
+    } else {
+        false
+    };
     let seed = active.req.sampling.seed ^ (active.generated.len() as u64);
     let (tok, lp) = sample_next_token(
         &logits,
         &active.req.sampling,
-        &full_hist,
-        mask_words.as_deref(),
+        &active.full_hist,
+        has_mask.then_some(active.mask_scratch.as_slice()),
         Some(active.req.reasoning_ban),
         seed,
     )?;
@@ -379,39 +424,6 @@ pub fn decode_one_lane(
         active.sched.state = RequestSlotState::Finished;
     }
     Ok(())
-}
-
-fn stop_triggered(
-    req: &GenerationRequest,
-    grammar: Option<&GrammarSession>,
-    generated: &[i32],
-    tok: i32,
-) -> bool {
-    let is_eos = !req.stop.ignore_eos && req.stop.eos_tokens.contains(&tok);
-    let stopped_seq = req
-        .stop
-        .stop_sequences
-        .iter()
-        .any(|seq| !seq.is_empty() && generated.ends_with(seq));
-    let reached_len = generated.len() >= req.max_tokens as usize;
-    let grammar_done = grammar.is_some_and(|s| s.is_complete() && is_eos);
-    is_eos || stopped_seq || reached_len || grammar_done
-}
-
-fn count_commit_until_stop(
-    req: &GenerationRequest,
-    grammar: Option<&GrammarSession>,
-    prev_generated: &[i32],
-    accepted: &[(i32, f32)],
-) -> usize {
-    let mut sim = prev_generated.to_vec();
-    for (idx, &(tok, _)) in accepted.iter().enumerate() {
-        sim.push(tok);
-        if stop_triggered(req, grammar, &sim, tok) {
-            return idx + 1;
-        }
-    }
-    accepted.len()
 }
 
 fn planned_emit_count(active: &ActiveLane, accepted: &[(i32, f32)]) -> usize {
@@ -426,6 +438,7 @@ fn planned_emit_count(active: &ActiveLane, accepted: &[(i32, f32)]) -> usize {
 fn commit_token(active: &mut ActiveLane, tok: i32, lp: f32) -> bool {
     let step_idx = active.generated.len() as u32;
     active.generated.push(tok);
+    active.full_hist.push(tok);
     active.logprobs.push(lp);
     if let Some(cb) = active.on_token.as_mut() {
         cb(GenerationTokenEvent {
@@ -440,28 +453,4 @@ fn commit_token(active: &mut ActiveLane, tok: i32, lp: f32) -> bool {
         &active.generated,
         tok,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::count_commit_until_stop;
-    use crate::types::GenerationRequest;
-
-    #[test]
-    fn speculative_early_stop_truncates_commit_count() {
-        let accepted = [(10, -0.1), (2, -0.2), (30, -0.3)];
-        let mut req_eos = GenerationRequest::greedy(vec![1, 2, 3], 10);
-        req_eos.stop.eos_tokens = vec![2];
-        assert_eq!(count_commit_until_stop(&req_eos, None, &[7], &accepted), 2);
-
-        let mut req_seq = GenerationRequest::greedy(vec![1, 2, 3], 10);
-        req_seq.stop.stop_sequences = vec![vec![7, 10]];
-        assert_eq!(count_commit_until_stop(&req_seq, None, &[7], &accepted), 1);
-
-        let req_len = GenerationRequest::greedy(vec![1, 2, 3], 3);
-        assert_eq!(
-            count_commit_until_stop(&req_len, None, &[7, 8], &accepted),
-            1
-        );
-    }
 }

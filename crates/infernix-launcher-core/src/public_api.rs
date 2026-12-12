@@ -63,7 +63,10 @@ pub async fn handle_public_proxy(
         .unwrap_or_else(|| uri.path().to_owned());
 
     let client = check_public_api_auth(&app, &headers)?;
-    let body = axum::body::to_bytes(req.into_body(), 128 << 20)
+    let max_body = infernix_core::tuning::active_tuning()
+        .launcher
+        .proxy_max_request_bytes;
+    let body = axum::body::to_bytes(req.into_body(), max_body)
         .await
         .map_err(|e| LauncherError::InvalidRequest(format!("body read error: {e}")))?;
 

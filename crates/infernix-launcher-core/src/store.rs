@@ -143,7 +143,11 @@ impl LauncherStore {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
                 if let Ok(ev) = serde_json::from_str::<EventEntry>(&line) {
                     next_event_seq = next_event_seq.max(ev.seq + 1);
-                    if events.len() >= 1000 {
+                    let cap = infernix_core::tuning::active_tuning()
+                        .launcher
+                        .event_store_cap
+                        .max(1);
+                    while events.len() >= cap {
                         events.pop_front();
                     }
                     events.push_back(ev);
@@ -176,7 +180,11 @@ impl LauncherStore {
             message: message.into(),
         };
         self.next_event_seq += 1;
-        if self.events.len() >= 1000 {
+        let cap = infernix_core::tuning::active_tuning()
+            .launcher
+            .event_store_cap
+            .max(1);
+        while self.events.len() >= cap {
             self.events.pop_front();
         }
         self.events.push_back(entry.clone());

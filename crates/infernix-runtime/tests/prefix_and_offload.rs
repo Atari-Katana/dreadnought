@@ -110,7 +110,15 @@ fn prefix_index_radix_matching_pinning_eviction_and_persist_roundtrip() {
     idx.set_queue_holds(&[s2]);
     assert!(!idx.evict_one_host_snapshot(0));
     idx.set_queue_holds(&[]);
-    assert!(idx.evict_one_host_snapshot(0));
+
+    // Tool-call hold protects snapshot until deadline expires.
+    let now_ms = 1_000_000u64;
+    assert!(idx.hold_for_tool_call(s2, now_ms));
+    assert!(!idx.evict_one_host_snapshot(now_ms + 1));
+    assert!(idx.hold_for_next_turn(s2, now_ms));
+    assert!(!idx.evict_one_host_snapshot(now_ms + 1));
+
+    assert!(idx.evict_one_host_snapshot(now_ms + 1_000_000));
     assert_eq!(idx.snapshot_count(), 1);
     idx.unpin_path(s1);
 

@@ -33,13 +33,17 @@ pub fn cmd_bench_gpu(
     let ev_start = CudaEvent::new(&ctx, true).map_err(|e| e.to_string())?;
     let ev_stop = CudaEvent::new(&ctx, true).map_err(|e| e.to_string())?;
 
-    // 1. Device-to-Device HBM copy benchmark (64 MiB)
-    let copy_bytes: usize = 64 << 20;
+    let tools_cfg = &infernix_core::tuning::active_tuning().tools;
+    // 1. Device-to-Device HBM copy benchmark
+    let copy_bytes: usize = tools_cfg.bench_gpu_copy_bytes.max(4096) as usize;
+    let warmup = tools_cfg.bench_gpu_warmup_iters as usize;
     let mut src = DeviceBuffer::alloc(&ctx, copy_bytes).map_err(|e| e.to_string())?;
     let mut dst = DeviceBuffer::alloc(&ctx, copy_bytes).map_err(|e| e.to_string())?;
     src.memset_zero_async(&stream).map_err(|e| e.to_string())?;
-    dst.copy_from_device_async(&src, copy_bytes, &stream)
-        .map_err(|e| e.to_string())?;
+    for _ in 0..warmup {
+        dst.copy_from_device_async(&src, copy_bytes, &stream)
+            .map_err(|e| e.to_string())?;
+    }
     stream.synchronize().map_err(|e| e.to_string())?;
 
     ev_start.record(&stream).map_err(|e| e.to_string())?;

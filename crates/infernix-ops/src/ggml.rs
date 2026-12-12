@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
 use infernix_core::ggml::{ggml_block_bytes, ggml_block_elems, is_ggml};
+use infernix_core::tuning::with_active_tuning;
 use infernix_core::weight::{QType, QuantLayout, WeightGeometry};
 
 use crate::error::{OpsError, OpsResult};
@@ -15,7 +16,6 @@ const TABLES_A_CUH: &str = include_str!("../kernels/ggml_tables_a.cuh");
 const TABLES_B_CUH: &str = include_str!("../kernels/ggml_tables_b.cuh");
 const KERNEL_CU: &str = include_str!("../kernels/ggml_ops.cu");
 const MOD_NAME: &str = "ggml_ops.cu";
-const BLOCK: u32 = 256;
 
 fn combined_kernel_source() -> &'static str {
     static SRC: OnceLock<String> = OnceLock::new();
@@ -109,18 +109,20 @@ pub fn ggml_linear_bf16(
     let mut t16_i32 = tiles16;
     let mut out_f32 = i32::from(out_dtype == LinearOutDType::F32);
 
+    let block = with_active_tuning(|t| t.ops.ggml_block_threads);
     let warps = m_rows
         .checked_mul(n_rows)
         .ok_or_else(|| OpsError::InvalidShape("ggml_linear M*N overflow".into()))?;
     let threads = warps
         .checked_mul(32)
         .ok_or_else(|| OpsError::InvalidShape("ggml_linear thread count overflow".into()))?;
-    let grid_x = u32::try_from(threads.div_ceil(BLOCK as usize).max(1))
+    let grid_x = u32::try_from(threads.div_ceil(block as usize).max(1))
         .ok()
         .filter(|&g| g <= i32::MAX as u32)
         .ok_or_else(|| OpsError::InvalidShape("ggml_linear grid_x overflow".into()))?;
 
-    let module = cache.get_or_compile(ctx, MOD_NAME, combined_kernel_source())?;
+    let module =
+        cache.get_or_compile_with(ctx, MOD_NAME, combined_kernel_source(), 0, true, Vec::new)?;
     let func = module.function("ggml_linear_bf16_kernel")?;
     let (mut px, mut pw, mut po) = (x_bf16, weight_ptr, y_out);
     let mut params: [*mut c_void; 11] = [
@@ -137,7 +139,7 @@ pub fn ggml_linear_bf16(
         (&mut out_f32 as *mut i32).cast(),
     ];
     // SAFETY: Valid `[m_rows, k_cols]` BF16 input, GGML weight buffer, and `[m_rows, n_rows]` output.
-    unsafe { func.launch([grid_x, 1, 1], [BLOCK, 1, 1], 0, stream, &mut params) }?;
+    unsafe { func.launch([grid_x, 1, 1], [block, 1, 1], 0, stream, &mut params) }?;
     Ok(())
 }
 
@@ -212,7 +214,9 @@ pub fn ggml_embed_bf16(
         .map_err(|_| OpsError::InvalidShape("ggml_embed hidden overflows u32".into()))?;
     let (mut be_u32, mut bb_u32) = (blk_elems, blk_bytes);
 
-    let module = cache.get_or_compile(ctx, MOD_NAME, combined_kernel_source())?;
+    let block = with_active_tuning(|t| t.ops.ggml_block_threads);
+    let module =
+        cache.get_or_compile_with(ctx, MOD_NAME, combined_kernel_source(), 0, true, Vec::new)?;
     let func = module.function("ggml_embed_bf16_kernel")?;
     let (mut pid, mut pt, mut po) = (ids_i32, table_ptr, out_bf16);
     let mut params: [*mut c_void; 9] = [
@@ -227,6 +231,6 @@ pub fn ggml_embed_bf16(
         (&mut bb_u32 as *mut u32).cast(),
     ];
     // SAFETY: Caller provides valid `[tokens]` I32 ids, `[vocab, hidden]` GGML table, and `[tokens, hidden]` BF16 out.
-    unsafe { func.launch([t_u32, 1, 1], [BLOCK, 1, 1], 0, stream, &mut params) }?;
+    unsafe { func.launch([t_u32, 1, 1], [block, 1, 1], 0, stream, &mut params) }?;
     Ok(())
 }

@@ -93,19 +93,20 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
+        let lt = &infernix_core::tuning::active_tuning().launcher;
         Self {
-            host: "127.0.0.1".into(),
-            port: 1234,
+            host: lt.default_host.clone(),
+            port: lt.default_port,
             cors: true,
             allow_remote_admin: false,
             serve_executable: String::new(),
             model_dirs: Vec::new(),
-            scan_depth: 3,
+            scan_depth: lt.scan_depth,
             download_dir: String::new(),
             child_port: 0,
-            drain_timeout_s: 30,
-            load_timeout_s: 600,
-            stop_timeout_s: 15,
+            drain_timeout_s: lt.drain_timeout_s,
+            load_timeout_s: lt.load_timeout_s,
+            stop_timeout_s: lt.stop_timeout_s,
             idle_unload_min: 0,
             model_routes: Vec::new(),
             pin_loaded: false,
@@ -113,7 +114,7 @@ impl Default for Settings {
             unknown_model: UnknownModelPolicy::Loaded,
             default_model: None,
             autoload: false,
-            download_connections: 4,
+            download_connections: lt.download_connections,
             verify_downloads: true,
             hf_token: String::new(),
             open_browser: true,
@@ -122,9 +123,9 @@ impl Default for Settings {
             log_bodies: false,
             watchdog: true,
             restart_on_failure: true,
-            hang_timeout_s: 120,
-            stall_timeout_s: 60,
-            load_ram_floor_mib: 1024,
+            hang_timeout_s: lt.hang_timeout_s,
+            stall_timeout_s: lt.stall_timeout_s,
+            load_ram_floor_mib: lt.load_ram_floor_mib,
         }
     }
 }

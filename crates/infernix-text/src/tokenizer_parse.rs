@@ -10,8 +10,6 @@ use crate::tokenizer_bytes::{
     BpeMergeTable, INKLING_SPLIT_PATTERN, QWEN_SPLIT_PATTERN, unicode_str_to_bytes,
 };
 
-pub(crate) const MAX_TOKEN_ID: i64 = 1_000_000;
-
 pub(crate) struct ParsedTokenizerTables {
     pub vocab_bytes: Vec<Vec<u8>>,
     pub special_flags: Vec<bool>,
@@ -34,14 +32,15 @@ pub(crate) fn parse_tokenizer_tables(
         .and_then(Value::as_object)
         .ok_or_else(|| TextError::InvalidTokenizer("model.vocab must be object".into()))?;
 
+    let max_token_id = infernix_core::tuning::active_tuning().text.max_token_id;
     let mut max_id = -1i64;
     for (tok_str, id_val) in vocab_obj {
         let id = id_val.as_i64().ok_or_else(|| {
             TextError::InvalidTokenizer(format!("non-integer token id for '{tok_str}'"))
         })?;
-        if !(0..=MAX_TOKEN_ID).contains(&id) {
+        if !(0..=max_token_id).contains(&id) {
             return Err(TextError::InvalidTokenizer(format!(
-                "token id {id} out of range [0, {MAX_TOKEN_ID}]"
+                "token id {id} out of range [0, {max_token_id}]"
             )));
         }
         max_id = max_id.max(id);
@@ -57,7 +56,7 @@ pub(crate) fn parse_tokenizer_tables(
                 .get("id")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| TextError::InvalidTokenizer("added_token missing id".into()))?;
-            if !(0..=MAX_TOKEN_ID).contains(&id_i64) {
+            if !(0..=max_token_id).contains(&id_i64) {
                 return Err(TextError::InvalidTokenizer(format!(
                     "added_token id {id_i64} out of range"
                 )));

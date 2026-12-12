@@ -72,10 +72,11 @@ fn summarize(mut xs: Vec<f64>) -> Stats {
 }
 
 fn parse_args(args: &[String]) -> Result<BenchInferArgs, String> {
+    let tools_cfg = &infernix_core::tuning::active_tuning().tools;
     let mut out = BenchInferArgs {
         artifact: PathBuf::new(),
-        prompt_tokens: 128,
-        max_new: 64,
+        prompt_tokens: tools_cfg.bench_infer_prompt_tokens,
+        max_new: tools_cfg.bench_infer_max_new,
         iters: 3,
         warmup: 1,
         kv_format: KvCacheStorage::BFloat16,
@@ -263,6 +264,7 @@ pub fn parse_and_run_bench_infer(args: &[String]) -> Result<(), String> {
         artifact_path: cfg.artifact.clone(),
         device_ordinal: cfg.device,
         concurrency: cfg.concurrency,
+        decision_lanes: 0,
         kv_capacity: KvCapacityPolicy::explicit_capacity(kv_cap),
         kv_format: cfg.kv_format,
         max_context_tokens: Some(slot_tokens),

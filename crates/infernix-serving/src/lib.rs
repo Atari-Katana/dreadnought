@@ -16,3 +16,4 @@ pub mod score_route;
 pub mod server;
 pub mod tool_calls;
 pub mod tool_search;
+pub mod tool_search_bm25;

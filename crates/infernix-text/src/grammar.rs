@@ -1,7 +1,7 @@
 //! Constrained output grammar compiler, incremental token-mask session,
 //! Choice/Regex/JSON/GBNF matchers, and reasoning-prelude framing (`src/text/grammar.h`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use fancy_regex::Regex;
@@ -204,17 +204,34 @@ enum SessionPhase {
     InContent,
 }
 
+#[derive(Debug, Clone)]
+enum UndoMatcher {
+    None,
+    TruncateBuffer(usize),
+    GbnfRollback(usize),
+}
+
 /// Active per-request constrained decoding recognizer state.
 #[derive(Debug, Clone)]
 pub struct GrammarSession {
     inner: InnerMatcher,
     phase: SessionPhase,
-    history: Vec<(InnerMatcher, SessionPhase)>,
+    history: Vec<(UndoMatcher, SessionPhase)>,
 }
 
 impl GrammarSession {
     /// Checks whether emitting `token_id` is permitted in current state.
     pub fn can_accept_token(&self, tok: &Tokenizer, eos_tokens: &[i32], token_id: i32) -> bool {
+        self.can_accept_token_with_first(tok, eos_tokens, token_id, None)
+    }
+
+    fn can_accept_token_with_first(
+        &self,
+        tok: &Tokenizer,
+        eos_tokens: &[i32],
+        token_id: i32,
+        first_bytes: Option<&[bool; 256]>,
+    ) -> bool {
         match &self.phase {
             SessionPhase::InReasoning {
                 framing,
@@ -235,7 +252,8 @@ impl GrammarSession {
                 if piece.len() <= rem.len() {
                     rem.starts_with(piece)
                 } else {
-                    piece.starts_with(rem) && self.inner.can_accept_bytes(&piece[rem.len()..])
+                    let tail = &piece[rem.len()..];
+                    piece.starts_with(rem) && self.inner_can_accept(tail, first_bytes)
                 }
             }
             SessionPhase::InContent => {
@@ -246,8 +264,27 @@ impl GrammarSession {
                     return false;
                 }
                 tok.token_bytes(token_id)
-                    .is_some_and(|bytes| self.inner.can_accept_bytes(bytes))
+                    .is_some_and(|bytes| self.inner_can_accept(bytes, first_bytes))
             }
+        }
+    }
+
+    fn inner_can_accept(&self, bytes: &[u8], first_bytes: Option<&[bool; 256]>) -> bool {
+        match (&self.inner, first_bytes) {
+            (
+                InnerMatcher::Regex { matcher, .. } | InnerMatcher::Gbnf { matcher, .. },
+                Some(fb),
+            ) => matcher.can_accept_bytes_with_first(bytes, fb),
+            _ => self.inner.can_accept_bytes(bytes),
+        }
+    }
+
+    fn current_undo_marker(&self) -> (usize, usize) {
+        match &self.inner {
+            InnerMatcher::Choice { buffer, .. } | InnerMatcher::Regex { buffer, .. } => {
+                (buffer.len(), 0)
+            }
+            InnerMatcher::Gbnf { .. } => (0, 0),
         }
     }
 
@@ -256,14 +293,17 @@ impl GrammarSession {
         if !self.can_accept_token(tok, eos_tokens, token_id) {
             return false;
         }
-        self.history.push((self.inner.clone(), self.phase.clone()));
+        let prev_phase = self.phase.clone();
+        let (prev_buf_len, _) = self.current_undo_marker();
 
         if eos_tokens.contains(&token_id) {
+            self.history.push((UndoMatcher::None, prev_phase));
             return true;
         }
 
         let piece = tok.token_bytes(token_id).unwrap_or(&[]);
-        match &mut self.phase {
+        let mut gbnf_bytes = 0usize;
+        let ok = match &mut self.phase {
             SessionPhase::InReasoning {
                 framing,
                 sep_offset,
@@ -277,23 +317,48 @@ impl GrammarSession {
                             *in_separator = true;
                         }
                     }
-                    return true;
+                    true
+                } else {
+                    let sep = framing.separator.as_bytes();
+                    let rem_len = sep.len() - *sep_offset;
+                    if piece.len() < rem_len {
+                        *sep_offset += piece.len();
+                        true
+                    } else {
+                        let overflow = &piece[rem_len..];
+                        self.phase = SessionPhase::InContent;
+                        gbnf_bytes = overflow.len();
+                        if overflow.is_empty() {
+                            true
+                        } else {
+                            self.inner.accept_bytes(overflow)
+                        }
+                    }
                 }
-                let sep = framing.separator.as_bytes();
-                let rem_len = sep.len() - *sep_offset;
-                if piece.len() < rem_len {
-                    *sep_offset += piece.len();
-                    return true;
-                }
-                let overflow = &piece[rem_len..];
-                self.phase = SessionPhase::InContent;
-                if !overflow.is_empty() {
-                    return self.inner.accept_bytes(overflow);
-                }
-                true
             }
-            SessionPhase::InContent => self.inner.accept_bytes(piece),
-        }
+            SessionPhase::InContent => {
+                gbnf_bytes = piece.len();
+                self.inner.accept_bytes(piece)
+            }
+        };
+        let undo = match &self.inner {
+            InnerMatcher::Choice { .. } => {
+                if gbnf_bytes > 0 {
+                    UndoMatcher::TruncateBuffer(prev_buf_len)
+                } else {
+                    UndoMatcher::None
+                }
+            }
+            InnerMatcher::Regex { .. } | InnerMatcher::Gbnf { .. } => {
+                if gbnf_bytes > 0 {
+                    UndoMatcher::GbnfRollback(gbnf_bytes)
+                } else {
+                    UndoMatcher::None
+                }
+            }
+        };
+        self.history.push((undo, prev_phase));
+        ok
     }
 
     /// True if the active session is inside constrained content and has reached an accepting state.
@@ -307,28 +372,64 @@ impl GrammarSession {
             return;
         }
         let target_idx = self.history.len().saturating_sub(steps);
-        let (inner, phase) = self.history[target_idx].clone();
-        self.history.truncate(target_idx);
-        self.inner = inner;
-        self.phase = phase;
+        while self.history.len() > target_idx {
+            let (undo, prev_phase) = self.history.pop().expect("checked non-empty");
+            match undo {
+                UndoMatcher::None => {}
+                UndoMatcher::TruncateBuffer(prev_len) => {
+                    if let InnerMatcher::Choice { buffer, .. } = &mut self.inner {
+                        buffer.truncate(prev_len);
+                    }
+                }
+                UndoMatcher::GbnfRollback(nbytes) => match &mut self.inner {
+                    InnerMatcher::Regex {
+                        matcher, buffer, ..
+                    } => {
+                        matcher.rollback(nbytes);
+                        let keep = buffer.len().saturating_sub(nbytes);
+                        buffer.truncate(keep);
+                    }
+                    InnerMatcher::Gbnf {
+                        matcher,
+                        step_bytes,
+                    } => {
+                        matcher.rollback(nbytes);
+                        let _ = step_bytes.pop();
+                    }
+                    InnerMatcher::Choice { .. } => {}
+                },
+            }
+            self.phase = prev_phase;
+        }
     }
 
     /// Fills a packed GPU `u32` vocab bitmask (`ceil(vocab_size / 32)` words).
     pub fn fill_token_bitmask(&self, tok: &Tokenizer, eos_tokens: &[i32], bitmask: &mut [u32]) {
         bitmask.fill(0);
         let limit = tok.vocab_size().min(bitmask.len().saturating_mul(32));
+        let first_bytes = match &self.inner {
+            InnerMatcher::Regex { matcher, .. } | InnerMatcher::Gbnf { matcher, .. } => {
+                Some(matcher.allowed_first_bytes())
+            }
+            InnerMatcher::Choice { .. } => None,
+        };
         for id in 0..limit {
             let tid = id as i32;
-            if self.can_accept_token(tok, eos_tokens, tid) {
+            if self.can_accept_token_with_first(tok, eos_tokens, tid, first_bytes.as_ref()) {
                 bitmask[id >> 5] |= 1u32 << (id & 31);
             }
         }
     }
 }
 
-/// Shared cache of compiled grammars (`src/text/grammar.h`).
+/// Shared bounded FIFO cache of compiled grammars (`src/text/grammar.h`).
 pub struct GrammarCache {
-    entries: Mutex<HashMap<OutputConstraint, Arc<CompiledGrammar>>>,
+    state: Mutex<GrammarCacheState>,
+}
+
+struct GrammarCacheState {
+    entries: HashMap<OutputConstraint, Arc<CompiledGrammar>>,
+    order: VecDeque<OutputConstraint>,
 }
 
 impl Default for GrammarCache {
@@ -340,7 +441,10 @@ impl Default for GrammarCache {
 impl GrammarCache {
     pub fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(GrammarCacheState {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            }),
         }
     }
 
@@ -348,14 +452,31 @@ impl GrammarCache {
         &self,
         constraint: &OutputConstraint,
     ) -> TextResult<Arc<CompiledGrammar>> {
-        if let Some(cached) = self.entries.lock().get(constraint).cloned() {
+        let max_entries = infernix_core::tuning::active_tuning()
+            .text
+            .grammar_cache_max_entries;
+        if max_entries == 0 {
+            return Ok(Arc::new(CompiledGrammar::compile(constraint)?));
+        }
+        if let Some(cached) = self.state.lock().entries.get(constraint).cloned() {
             return Ok(cached);
         }
         let compiled = Arc::new(CompiledGrammar::compile(constraint)?);
-        let mut guard = self.entries.lock();
-        let entry = guard
-            .entry(constraint.clone())
-            .or_insert_with(|| Arc::clone(&compiled));
-        Ok(Arc::clone(entry))
+        let mut guard = self.state.lock();
+        if let Some(existing) = guard.entries.get(constraint).cloned() {
+            return Ok(existing);
+        }
+        while guard.entries.len() >= max_entries {
+            if let Some(oldest) = guard.order.pop_front() {
+                guard.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.order.push_back(constraint.clone());
+        guard
+            .entries
+            .insert(constraint.clone(), Arc::clone(&compiled));
+        Ok(compiled)
     }
 }

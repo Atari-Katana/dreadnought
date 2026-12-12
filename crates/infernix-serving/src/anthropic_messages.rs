@@ -124,7 +124,11 @@ fn build_anthropic_content_and_stop(
                 .get("limit")
                 .and_then(Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(5)
+                .unwrap_or(
+                    infernix_core::tuning::active_tuning()
+                        .serving
+                        .default_tool_search_limit,
+                )
                 .clamp(1, 100);
             let matches =
                 search_deferred_tools(&prep.partition.deferred_tools, query, spec.is_regex, limit);

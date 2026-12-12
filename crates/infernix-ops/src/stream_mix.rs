@@ -4,13 +4,17 @@
 use std::ffi::c_void;
 
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
+use infernix_core::tuning::active_tuning;
 
 use crate::error::{OpsError, OpsResult};
 use crate::kernel_cache::{KernelCache, grid_1d};
 
 const KERNEL_SRC: &str = include_str!("../kernels/stream_mix.cu");
 const MOD_NAME: &str = "stream_mix.cu";
-const BLOCK: u32 = 256;
+
+fn block() -> u32 {
+    active_tuning().ops.stream_mix_block_threads
+}
 
 fn checked_mul_3(a: usize, b: usize, c: usize, label: &str) -> OpsResult<usize> {
     a.checked_mul(b)
@@ -51,8 +55,8 @@ pub fn gated_blend_bf16(
     // SAFETY: Valid `n`-element BF16 buffers on device.
     unsafe {
         func.launch(
-            [grid_1d(n, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(n, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -97,8 +101,8 @@ pub fn weighted_sum_streams_bf16(
     // SAFETY: Valid stream/weight/out buffers on device.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -141,8 +145,8 @@ pub fn broadcast_streams_bf16(
     // SAFETY: Valid delta/weight/stream buffers on device.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -183,8 +187,8 @@ pub fn init_streams_bf16(
     // SAFETY: Valid `[tokens, hidden]` and `[tokens, n_streams, hidden]` BF16 buffers.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -243,8 +247,8 @@ pub fn hc_gates_bf16(
     // SAFETY: Valid HC gate tensors on device.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -289,8 +293,8 @@ pub fn hc_mix_collapse_bf16(
     // SAFETY: Valid `[tokens, n_streams, hidden]` and `[tokens, hidden]` BF16 buffers.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -333,8 +337,8 @@ pub fn sigmoid_scalar_scale_add_bf16(
     // SAFETY: Valid `[tokens, hidden]` and `[tokens]` BF16 buffers on device.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -377,6 +381,6 @@ pub fn block_residual_mix_bf16(
         (&mut e_val as *mut f32).cast(),
     ];
     // SAFETY: Valid `[n_blocks, tokens, hidden]` BF16 and `[hidden]` FP32 buffers.
-    unsafe { func.launch([t_u32, 1, 1], [BLOCK, 1, 1], 0, stream, &mut params) }?;
+    unsafe { func.launch([t_u32, 1, 1], [block(), 1, 1], 0, stream, &mut params) }?;
     Ok(())
 }

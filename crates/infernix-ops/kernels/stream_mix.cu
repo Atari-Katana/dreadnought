@@ -161,8 +161,8 @@ extern "C" __global__ void block_residual_mix_bf16_kernel(
     if (t >= tokens || n_blocks == 0u || n_blocks > 64u) {
         return;
     }
-    __shared__ float warp_a[8];
-    __shared__ float warp_b[8];
+    __shared__ float warp_a[32];
+    __shared__ float warp_b[32];
     __shared__ float scores[64];
 
     u32 warp = threadIdx.x >> 5;

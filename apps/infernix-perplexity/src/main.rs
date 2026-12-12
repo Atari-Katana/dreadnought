@@ -45,15 +45,16 @@ fn usage(argv0: &str) -> String {
 }
 
 fn parse_args(args: &[String]) -> Result<PplOptions, String> {
+    let tools_cfg = &infernix_core::tuning::active_tuning().tools;
     let mut opts = PplOptions {
         help: false,
         artifact: PathBuf::new(),
         text: None,
         corpus: None,
         output: None,
-        context: 4096,
-        stride: 2048,
-        prefill_chunk: 1024,
+        context: tools_cfg.perplexity_context,
+        stride: tools_cfg.perplexity_stride,
+        prefill_chunk: tools_cfg.perplexity_prefill_chunk,
         device: 0,
         kv_cache: KvCacheStorage::BFloat16,
         logits_dtype: LogitsDtype::Fp32,
@@ -194,6 +195,9 @@ fn load_documents(
 }
 
 fn run() -> Result<(), String> {
+    if let Err(e) = infernix_core::tuning::load_and_install_default_profile(None) {
+        eprintln!("warning: tuning profile load failed: {e}");
+    }
     let args: Vec<String> = std::env::args().collect();
     let argv0 = args
         .first()

@@ -4,13 +4,13 @@
 use std::ffi::c_void;
 
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
+use infernix_core::tuning::with_active_tuning;
 
 use crate::error::{OpsError, OpsResult};
 use crate::kernel_cache::{KernelCache, grid_1d};
 
 const KERNEL_SRC: &str = include_str!("../kernels/linear_attention.cu");
 const MOD_NAME: &str = "linear_attention.cu";
-const BLOCK: u32 = 256;
 
 /// Applies depthwise `k=4` causal convolution with SiLU activation (`[tokens, channels]`) and
 /// updates 3-step recurrent convolution state (`[3, channels]`).
@@ -52,11 +52,12 @@ pub fn causal_conv1d_silu_bf16(
         (&mut c_u32 as *mut u32).cast(),
         (&mut t_u32 as *mut u32).cast(),
     ];
+    let block = with_active_tuning(|t| t.ops.linear_attn_block_threads);
     // SAFETY: Caller supplies valid `[tokens, channels]`, `[4, channels]`, `[3, channels]` BF16 buffers.
     unsafe {
         f_out.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block), 1, 1],
+            [block, 1, 1],
             0,
             stream,
             &mut params_out,
@@ -74,8 +75,8 @@ pub fn causal_conv1d_silu_bf16(
     // SAFETY: Stream ordering ensures output read completes before `state_out` is written even if aliased to `state_in`.
     unsafe {
         f_state.launch(
-            [grid_1d(channels, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(channels, block), 1, 1],
+            [block, 1, 1],
             0,
             stream,
             &mut params_st,
@@ -134,11 +135,12 @@ pub fn gdn_gating_f32(
         (&mut total_u64 as *mut u64).cast(),
         (&mut direct_i32 as *mut i32).cast(),
     ];
+    let block = with_active_tuning(|t| t.ops.linear_attn_block_threads);
     // SAFETY: Valid `[tokens, heads]` and `[heads]` device buffers.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block), 1, 1],
+            [block, 1, 1],
             0,
             stream,
             &mut params,
@@ -178,6 +180,29 @@ pub fn gated_delta_rule_f32(
         .map_err(|_| OpsError::InvalidShape("gated_delta_rule d_v overflows u32".into()))?;
 
     let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    if d_k == 128 {
+        let func = module.function("gated_delta_rule_dk128_f32_kernel")?;
+        let (mut pq, mut pk, mut pv, mut pg, mut pb, mut pst, mut po) =
+            (q, k, v, g, beta, state_inout, out);
+        let mut params: [*mut c_void; 10] = [
+            (&mut pq as *mut CUdeviceptr).cast(),
+            (&mut pk as *mut CUdeviceptr).cast(),
+            (&mut pv as *mut CUdeviceptr).cast(),
+            (&mut pg as *mut CUdeviceptr).cast(),
+            (&mut pb as *mut CUdeviceptr).cast(),
+            (&mut pst as *mut CUdeviceptr).cast(),
+            (&mut po as *mut CUdeviceptr).cast(),
+            (&mut h_u32 as *mut u32).cast(),
+            (&mut t_u32 as *mut u32).cast(),
+            (&mut dv_u32 as *mut u32).cast(),
+        ];
+        let grid_y = u32::try_from(d_v.div_ceil(32).max(1)).map_err(|_| {
+            OpsError::InvalidShape("gated_delta_rule d_v grid overflows u32".into())
+        })?;
+        // SAFETY: Caller provides valid `[tokens, heads, 128/d_v]` and `[heads, 128, d_v]` FP32 buffers.
+        unsafe { func.launch([h_u32, grid_y, 1], [32, 1, 1], 0, stream, &mut params) }?;
+        return Ok(());
+    }
     let func = module.function("gated_delta_rule_f32_kernel")?;
     let (mut pq, mut pk, mut pv, mut pg, mut pb, mut pst, mut po) =
         (q, k, v, g, beta, state_inout, out);
@@ -194,8 +219,141 @@ pub fn gated_delta_rule_f32(
         (&mut dk_u32 as *mut u32).cast(),
         (&mut dv_u32 as *mut u32).cast(),
     ];
-    let block_x = (d_v.min(256) as u32).max(32);
+    let (gdn_min, gdn_max) = with_active_tuning(|t| (t.ops.gdn_block_min, t.ops.gdn_block_max));
+    let block_x = (d_v as u32).clamp(gdn_min, gdn_max);
     // SAFETY: Caller provides valid `[tokens, heads, d_k/d_v]` and `[heads, d_k, d_v]` FP32 buffers.
     unsafe { func.launch([h_u32, 1, 1], [block_x, 1, 1], 0, stream, &mut params) }?;
+    Ok(())
+}
+
+/// Fused GDN depthwise `k=4` causal conv1d + SiLU + in-place state update reading separate `q/k/v` inputs
+/// and outputting BF16 `q/k` and FP32 `v`.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_conv1d_silu_direct(
+    cache: &KernelCache,
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    q_in: CUdeviceptr,
+    k_in: CUdeviceptr,
+    v_in: CUdeviceptr,
+    weight_4xc: CUdeviceptr,
+    state_inout_3xc: CUdeviceptr,
+    q_conv_bf16: CUdeviceptr,
+    k_conv_bf16: CUdeviceptr,
+    v_conv_f32: CUdeviceptr,
+    kw: usize,
+    vw: usize,
+    tokens: usize,
+) -> OpsResult<()> {
+    if kw == 0 || vw == 0 || tokens == 0 {
+        return Err(OpsError::InvalidShape(
+            "gdn_conv1d_silu_direct: zero dimension".into(),
+        ));
+    }
+    let cc = 2usize * kw + vw;
+    let mut kw_u32 = u32::try_from(kw)
+        .map_err(|_| OpsError::InvalidShape("gdn_conv1d kw overflows u32".into()))?;
+    let mut vw_u32 = u32::try_from(vw)
+        .map_err(|_| OpsError::InvalidShape("gdn_conv1d vw overflows u32".into()))?;
+    let mut t_u32 = u32::try_from(tokens)
+        .map_err(|_| OpsError::InvalidShape("gdn_conv1d tokens overflows u32".into()))?;
+    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let func = module.function("gdn_conv1d_silu_direct_kernel")?;
+    let (mut pq, mut pk, mut pv, mut pw, mut pst, mut pqo, mut pko, mut pvo) = (
+        q_in,
+        k_in,
+        v_in,
+        weight_4xc,
+        state_inout_3xc,
+        q_conv_bf16,
+        k_conv_bf16,
+        v_conv_f32,
+    );
+    let mut params: [*mut c_void; 11] = [
+        (&mut pq as *mut CUdeviceptr).cast(),
+        (&mut pk as *mut CUdeviceptr).cast(),
+        (&mut pv as *mut CUdeviceptr).cast(),
+        (&mut pw as *mut CUdeviceptr).cast(),
+        (&mut pst as *mut CUdeviceptr).cast(),
+        (&mut pqo as *mut CUdeviceptr).cast(),
+        (&mut pko as *mut CUdeviceptr).cast(),
+        (&mut pvo as *mut CUdeviceptr).cast(),
+        (&mut kw_u32 as *mut u32).cast(),
+        (&mut vw_u32 as *mut u32).cast(),
+        (&mut t_u32 as *mut u32).cast(),
+    ];
+    let block = with_active_tuning(|t| t.ops.linear_attn_block_threads);
+    // SAFETY: Caller supplies valid GDN conv1d device buffers.
+    unsafe {
+        func.launch(
+            [grid_1d(cc, block), 1, 1],
+            [block, 1, 1],
+            0,
+            stream,
+            &mut params,
+        )
+    }?;
+    Ok(())
+}
+
+/// Fused L2 norm + GQA head repeat + scale (`1/sqrt(k_dim)` on Q) + BF16->F32 cast for GDN Q/K.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_qk_norm_repeat_f32(
+    cache: &KernelCache,
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    q_conv_bf16: CUdeviceptr,
+    k_conv_bf16: CUdeviceptr,
+    q_out_f32: CUdeviceptr,
+    k_out_f32: CUdeviceptr,
+    tokens: usize,
+    kh: usize,
+    vh: usize,
+    kd: usize,
+    q_scale: f32,
+    eps: f32,
+) -> OpsResult<()> {
+    if tokens == 0 || kh == 0 || vh == 0 || kd == 0 || !vh.is_multiple_of(kh) {
+        return Err(OpsError::InvalidShape(
+            "gdn_qk_norm_repeat_f32 invalid shape".into(),
+        ));
+    }
+    let mut t_u32 =
+        u32::try_from(tokens).map_err(|_| OpsError::InvalidShape("tokens overflows u32".into()))?;
+    let mut kh_u32 =
+        u32::try_from(kh).map_err(|_| OpsError::InvalidShape("kh overflows u32".into()))?;
+    let mut vh_u32 =
+        u32::try_from(vh).map_err(|_| OpsError::InvalidShape("vh overflows u32".into()))?;
+    let mut kd_u32 =
+        u32::try_from(kd).map_err(|_| OpsError::InvalidShape("kd overflows u32".into()))?;
+    let (mut qs, mut ep) = (q_scale, eps);
+    let warps = 2usize * tokens * kh;
+    let threads = warps * 32;
+    let block = with_active_tuning(|t| t.ops.linear_attn_block_threads.max(32));
+    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let func = module.function("gdn_qk_norm_repeat_f32_kernel")?;
+    let (mut pqi, mut pki, mut pqo, mut pko) = (q_conv_bf16, k_conv_bf16, q_out_f32, k_out_f32);
+    let mut params: [*mut c_void; 10] = [
+        (&mut pqi as *mut CUdeviceptr).cast(),
+        (&mut pki as *mut CUdeviceptr).cast(),
+        (&mut pqo as *mut CUdeviceptr).cast(),
+        (&mut pko as *mut CUdeviceptr).cast(),
+        (&mut t_u32 as *mut u32).cast(),
+        (&mut kh_u32 as *mut u32).cast(),
+        (&mut vh_u32 as *mut u32).cast(),
+        (&mut kd_u32 as *mut u32).cast(),
+        (&mut qs as *mut f32).cast(),
+        (&mut ep as *mut f32).cast(),
+    ];
+    // SAFETY: Caller provides valid GDN conv output and expanded FP32 output device buffers.
+    unsafe {
+        func.launch(
+            [grid_1d(threads, block), 1, 1],
+            [block, 1, 1],
+            0,
+            stream,
+            &mut params,
+        )
+    }?;
     Ok(())
 }

@@ -1,18 +1,15 @@
-//! Shared SwiGLU Dense FFN and Sparse MoE GPU dispatch helpers across model families.
+//! Sparse MoE GPU dispatch helpers across model families (`mlp_dispatch` owns SwiGLU FFN).
 
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream, DeviceBuffer};
-use infernix_core::weight::{QType, QuantLayout, WeightGeometry, weight_geometry};
 use infernix_ops::KernelCache;
-use infernix_ops::adapters::tanh_softcap_bf16;
-use infernix_ops::elementwise::{residual_add_bf16, silu_and_mul_bf16};
+use infernix_ops::elementwise::residual_add_bf16;
 use infernix_ops::linear::LinearOutDType;
-use infernix_ops::linear_tc::{linear_add, linear_swiglu};
 use infernix_ops::moe_sampling::{moe_router_topk_f32, moe_weighted_combine_bf16};
 use infernix_ops::stream_mix::sigmoid_scalar_scale_add_bf16;
 
 use crate::error::{ModelError, ModelResult};
-use crate::forward_scratch::ForwardScratch;
-use crate::weights_loader::{DeviceWeight, DeviceWeightBacking};
+pub use crate::mlp_dispatch::{run_swiglu_mlp, run_swiglu_mlp_fused};
+use crate::weights_loader::DeviceWeight;
 
 /// Single expert `(gate, up, down)` weight triplet.
 #[derive(Clone)]
@@ -20,275 +17,6 @@ pub struct ExpertWeights {
     pub gate: DeviceWeight,
     pub up: DeviceWeight,
     pub down: DeviceWeight,
-}
-
-fn supports_quant_swiglu(geom: &WeightGeometry) -> bool {
-    use QType::*;
-    use QuantLayout::*;
-    matches!(
-        (geom.layout, geom.format),
-        (RowScale, Fp8E4M3FnRowBf16 | Fp8E4M3FnRowF32)
-            | (G32ScaleRows16, Fp8E4M3FnG32E8M0)
-            | (
-                RowSplit,
-                Q2G64Fp16 | Q4G64Fp16 | Q5G64Fp16 | Q6G64Fp16 | Q8G32Fp16
-            )
-            | (BlockScaleK16M128x4, Nvfp4 | Nvfp4Mul)
-            | (Rg16, Nvfp4Mul)
-    )
-}
-
-fn fused_gate_up_geom(
-    gate: &DeviceWeight,
-    up: &DeviceWeight,
-    intermediate: usize,
-) -> Option<(CUdeviceptr, WeightGeometry)> {
-    if gate.lora.is_some() || up.lora.is_some() {
-        return None;
-    }
-    match (&gate.backing, &up.backing) {
-        (
-            DeviceWeightBacking::Direct {
-                device_ptr: g_ptr,
-                geom: g_geom,
-            },
-            DeviceWeightBacking::Direct {
-                device_ptr: u_ptr,
-                geom: u_geom,
-            },
-        ) => {
-            if g_geom.layout != QuantLayout::Contiguous
-                || g_geom.format != QType::Bf16
-                || u_geom.layout != QuantLayout::Contiguous
-                || u_geom.format != QType::Bf16
-                || g_geom.shape != u_geom.shape
-                || g_geom.shape.len() != 2
-                || g_geom.shape[0] as usize != intermediate
-            {
-                return None;
-            }
-            let k = g_geom.shape[1];
-            let expected_u =
-                g_ptr.checked_add((intermediate as u64).checked_mul(k)?.checked_mul(2)?)?;
-            if *u_ptr != expected_u || (*g_ptr & 1) != 0 {
-                return None;
-            }
-            let gu_geom = weight_geometry(
-                QType::Bf16,
-                QuantLayout::Contiguous,
-                &[(2 * intermediate) as u64, k],
-            )
-            .ok()?;
-            Some((*g_ptr, gu_geom))
-        }
-        (
-            DeviceWeightBacking::QuantizedRowSlice {
-                parent_ptr: g_parent,
-                parent_geom: g_geom,
-                row_offset: g_off,
-                rows: g_rows,
-                cols: g_cols,
-            },
-            DeviceWeightBacking::QuantizedRowSlice {
-                parent_ptr: u_parent,
-                parent_geom: u_geom,
-                row_offset: u_off,
-                rows: u_rows,
-                cols: u_cols,
-            },
-        ) => {
-            let expected_shape = [(2 * intermediate) as u64, *g_cols as u64];
-            if g_parent != u_parent
-                || *g_off != 0
-                || *u_off != intermediate
-                || *g_rows != intermediate
-                || *u_rows != intermediate
-                || g_cols != u_cols
-                || g_geom.shape != expected_shape
-                || u_geom.shape != expected_shape
-                || u_geom.format != g_geom.format
-                || u_geom.layout != g_geom.layout
-                || !supports_quant_swiglu(g_geom)
-            {
-                return None;
-            }
-            Some((*g_parent, g_geom.clone()))
-        }
-        _ => None,
-    }
-}
-
-fn can_linear_add(down: &DeviceWeight) -> Option<(CUdeviceptr, &WeightGeometry)> {
-    if down.lora.is_some() {
-        return None;
-    }
-    match &down.backing {
-        DeviceWeightBacking::Direct { device_ptr, geom }
-            if geom.layout == QuantLayout::Contiguous && geom.format == QType::Bf16 =>
-        {
-            Some((*device_ptr, geom))
-        }
-        _ => None,
-    }
-}
-
-/// Evaluates SwiGLU FFN using caller-owned scratch buffers without synchronizing `stream`.
-/// Dispatches `linear_swiglu` when `gate`/`up` form an adjacent contiguous BF16 pair without
-/// softcap or LoRA, and `linear_add` directly into `resid_inout_bf16` when `down` is contiguous
-/// BF16 without LoRA. Returns `true` iff `resid_inout_bf16` was updated in-place.
-#[allow(clippy::too_many_arguments)]
-pub fn run_swiglu_mlp_fused(
-    cache: &KernelCache,
-    ctx: &CudaContext,
-    stream: &CudaStream,
-    x_bf16: CUdeviceptr,
-    expert: &ExpertWeights,
-    tokens: usize,
-    intermediate: usize,
-    gate_softcap: f32,
-    up_softcap: f32,
-    gate_buf: &mut DeviceBuffer,
-    up_buf: &mut DeviceBuffer,
-    act_buf: &mut DeviceBuffer,
-    out_bf16: CUdeviceptr,
-    resid_inout_bf16: Option<CUdeviceptr>,
-) -> ModelResult<bool> {
-    let act_bytes = tokens * intermediate * 2;
-    ForwardScratch::ensure_bytes_on_stream(act_buf, ctx, stream, act_bytes)?;
-
-    if gate_softcap <= 0.0
-        && up_softcap <= 0.0
-        && let Some((gu_ptr, gu_geom)) = fused_gate_up_geom(&expert.gate, &expert.up, intermediate)
-    {
-        linear_swiglu(
-            cache,
-            ctx,
-            stream,
-            x_bf16,
-            gu_ptr,
-            &gu_geom,
-            tokens,
-            act_buf.as_device_ptr(),
-            LinearOutDType::Bf16,
-        )?;
-    } else {
-        ForwardScratch::ensure_bytes_on_stream(gate_buf, ctx, stream, act_bytes)?;
-        ForwardScratch::ensure_bytes_on_stream(up_buf, ctx, stream, act_bytes)?;
-        expert.gate.project(
-            cache,
-            ctx,
-            stream,
-            x_bf16,
-            tokens,
-            gate_buf.as_device_ptr(),
-            LinearOutDType::Bf16,
-        )?;
-        expert.up.project(
-            cache,
-            ctx,
-            stream,
-            x_bf16,
-            tokens,
-            up_buf.as_device_ptr(),
-            LinearOutDType::Bf16,
-        )?;
-        if gate_softcap > 0.0 {
-            tanh_softcap_bf16(
-                cache,
-                ctx,
-                stream,
-                gate_buf.as_device_ptr(),
-                gate_buf.as_device_ptr(),
-                tokens * intermediate,
-                gate_softcap,
-            )?;
-        }
-        if up_softcap > 0.0 {
-            tanh_softcap_bf16(
-                cache,
-                ctx,
-                stream,
-                up_buf.as_device_ptr(),
-                up_buf.as_device_ptr(),
-                tokens * intermediate,
-                up_softcap,
-            )?;
-        }
-        silu_and_mul_bf16(
-            cache,
-            ctx,
-            stream,
-            gate_buf.as_device_ptr(),
-            up_buf.as_device_ptr(),
-            act_buf.as_device_ptr(),
-            tokens * intermediate,
-        )?;
-    }
-
-    if let Some(resid_ptr) = resid_inout_bf16
-        && let Some((d_ptr, d_geom)) = can_linear_add(&expert.down)
-    {
-        linear_add(
-            cache,
-            ctx,
-            stream,
-            act_buf.as_device_ptr(),
-            d_ptr,
-            d_geom,
-            tokens,
-            resid_ptr,
-            LinearOutDType::Bf16,
-        )?;
-        return Ok(true);
-    }
-
-    expert.down.project(
-        cache,
-        ctx,
-        stream,
-        act_buf.as_device_ptr(),
-        tokens,
-        out_bf16,
-        LinearOutDType::Bf16,
-    )?;
-    Ok(false)
-}
-
-/// Evaluates SwiGLU FFN: `out = down(silu(softcap(gate(x))) * softcap(up(x)))` (softcap <= 0 disables).
-#[allow(clippy::too_many_arguments)]
-pub fn run_swiglu_mlp(
-    cache: &KernelCache,
-    ctx: &CudaContext,
-    stream: &CudaStream,
-    x_bf16: CUdeviceptr,
-    expert: &ExpertWeights,
-    tokens: usize,
-    intermediate: usize,
-    gate_softcap: f32,
-    up_softcap: f32,
-    out_bf16: CUdeviceptr,
-) -> ModelResult<()> {
-    let mut gate_buf = DeviceBuffer::alloc(ctx, 0)?;
-    let mut up_buf = DeviceBuffer::alloc(ctx, 0)?;
-    let mut act_buf = DeviceBuffer::alloc(ctx, tokens * intermediate * 2)?;
-    let _ = run_swiglu_mlp_fused(
-        cache,
-        ctx,
-        stream,
-        x_bf16,
-        expert,
-        tokens,
-        intermediate,
-        gate_softcap,
-        up_softcap,
-        &mut gate_buf,
-        &mut up_buf,
-        &mut act_buf,
-        out_bf16,
-        None,
-    )?;
-    stream.synchronize()?;
-    Ok(())
 }
 
 /// Optional shared expert attached to a sparse MoE layer.
@@ -358,11 +86,11 @@ pub fn run_sparse_moe(
 
     let mut raw_ids = vec![0u8; tokens * opts.top_k * 4];
     ids_buf.copy_to_host(&mut raw_ids)?;
-    let mut raw_w = vec![0u8; tokens * opts.top_k * 4];
-    weights_buf.copy_to_host(&mut raw_w)?;
 
     let mut _scaled_buf = None;
     let weights_ptr = if (opts.route_scale - 1.0).abs() > 1e-7 {
+        let mut raw_w = vec![0u8; tokens * opts.top_k * 4];
+        weights_buf.copy_to_host(&mut raw_w)?;
         let mut scaled = Vec::with_capacity(tokens * opts.top_k * 4);
         for ch in raw_w.chunks_exact(4) {
             let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) * opts.route_scale;
@@ -411,28 +139,77 @@ fn run_routed_gather(
     let slot_elems = tokens * opts.top_k * opts.hidden_size;
     let expert_outs = DeviceBuffer::alloc(ctx, slot_elems * 2)?;
     let row_bytes = opts.hidden_size * 2;
+    let mut by_expert: Vec<Vec<(usize, usize)>> = vec![Vec::new(); experts.len()];
 
     for (slot_idx, ch) in raw_ids.chunks_exact(4).enumerate() {
         let eid = usize::try_from(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]))
             .map_err(|_| ModelError::InvalidInput("negative routed expert index".into()))?;
-        let exp = experts
-            .get(eid)
-            .ok_or_else(|| ModelError::InvalidInput(format!("routed expert {eid} out of range")))?;
-        let t = slot_idx / opts.top_k;
-        let tok_x = x_bf16 + (t * row_bytes) as u64;
-        let slot_ptr = expert_outs.as_device_ptr() + (slot_idx * row_bytes) as u64;
+        if eid >= experts.len() {
+            return Err(ModelError::InvalidInput(format!(
+                "routed expert {eid} out of range"
+            )));
+        }
+        by_expert[eid].push((slot_idx / opts.top_k, slot_idx));
+    }
+
+    let drv = infernix_core::cuda::CudaDriver::global()?;
+    let batch_bytes = if tokens > 1 { tokens * row_bytes } else { 0 };
+    let batch_in = DeviceBuffer::alloc(ctx, batch_bytes)?;
+    let batch_out = DeviceBuffer::alloc(ctx, batch_bytes)?;
+    for (eid, pairs) in by_expert.iter().enumerate() {
+        if pairs.is_empty() {
+            continue;
+        }
+        if pairs.len() == 1 {
+            let (t, slot_idx) = pairs[0];
+            run_swiglu_mlp(
+                cache,
+                ctx,
+                stream,
+                x_bf16 + (t * row_bytes) as u64,
+                &experts[eid],
+                1,
+                opts.intermediate_size,
+                opts.gate_softcap,
+                opts.up_softcap,
+                expert_outs.as_device_ptr() + (slot_idx * row_bytes) as u64,
+            )?;
+            continue;
+        }
+        for (bi, &(t, _)) in pairs.iter().enumerate() {
+            let rc = unsafe {
+                (drv.cu_memcpy_d_to_d_async)(
+                    batch_in.as_device_ptr() + (bi * row_bytes) as u64,
+                    x_bf16 + (t * row_bytes) as u64,
+                    row_bytes,
+                    stream.raw(),
+                )
+            };
+            drv.check(rc, "cuMemcpyDtoDAsync_v2")?;
+        }
         run_swiglu_mlp(
             cache,
             ctx,
             stream,
-            tok_x,
-            exp,
-            1,
+            batch_in.as_device_ptr(),
+            &experts[eid],
+            pairs.len(),
             opts.intermediate_size,
             opts.gate_softcap,
             opts.up_softcap,
-            slot_ptr,
+            batch_out.as_device_ptr(),
         )?;
+        for (bi, &(_, slot_idx)) in pairs.iter().enumerate() {
+            let rc = unsafe {
+                (drv.cu_memcpy_d_to_d_async)(
+                    expert_outs.as_device_ptr() + (slot_idx * row_bytes) as u64,
+                    batch_out.as_device_ptr() + (bi * row_bytes) as u64,
+                    row_bytes,
+                    stream.raw(),
+                )
+            };
+            drv.check(rc, "cuMemcpyDtoDAsync_v2")?;
+        }
     }
 
     moe_weighted_combine_bf16(

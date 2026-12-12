@@ -182,7 +182,11 @@ impl DrafterModel {
 
     pub fn default_draft_steps(&self) -> usize {
         match &self.weights {
-            DrafterWeights::Mtp(_) => 4,
+            DrafterWeights::Mtp(_) => {
+                infernix_core::tuning::active_tuning()
+                    .models
+                    .drafter_default_mtp_steps as usize
+            }
             DrafterWeights::Block(c, _) => c.block_size.saturating_sub(1).max(1) as usize,
         }
     }

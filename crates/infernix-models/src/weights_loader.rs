@@ -9,7 +9,6 @@ use infernix_artifact::peft_lora::PeftLoraAdapter;
 use infernix_artifact::reader::ArtifactReader;
 use infernix_artifact::schema::{ActivationPolicy, Directory, ObjectHandle};
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream, DeviceBuffer, PinnedHostBuffer};
-use infernix_core::dtype::dtype_size;
 use infernix_core::weight::{QType, QuantLayout, WeightGeometry, weight_geometry};
 use infernix_ops::KernelCache;
 use infernix_ops::adapters::{lora_add_bf16, slice_2d_bf16};
@@ -17,6 +16,7 @@ use infernix_ops::linear::{LinearOutDType, linear};
 
 use crate::error::{ModelError, ModelResult};
 use crate::weight_placement::{map_peft_module_to_binding, peft_lora_to_bf16};
+use crate::weights_stream::{GpuUploadJob, dtype_size_for_qtype, stream_upload_gpu_tensors};
 
 /// Backing device (or host-pinned) allocation for one `TensorObject`.
 pub struct LoadedTensorObject {
@@ -238,8 +238,10 @@ impl ArtifactWeightStore {
         skip_prefixes: &[&str],
         host_only_ids: &[&str],
     ) -> ModelResult<Self> {
+        reader.prepare_sequential_read()?;
         let dir = reader.directory();
         let mut objects = Vec::with_capacity(dir.objects.len());
+        let mut gpu_jobs = Vec::with_capacity(dir.objects.len());
         for (idx, obj) in dir.objects.iter().enumerate() {
             let Some(tobj) = obj.as_tensor() else {
                 objects.push(LoadedTensorObject {
@@ -264,8 +266,8 @@ impl ArtifactWeightStore {
                 });
                 continue;
             }
-            let raw = reader.read_object(ObjectHandle(idx))?;
             if host_only_ids.iter().any(|id| tobj.id == *id) {
+                let raw = reader.read_object(ObjectHandle(idx))?;
                 objects.push(LoadedTensorObject {
                     id: tobj.id.clone(),
                     geom,
@@ -276,20 +278,43 @@ impl ArtifactWeightStore {
                 });
                 continue;
             }
-            let mut dbuf = DeviceBuffer::alloc(ctx, raw.len())?;
-            dbuf.copy_from_host(&raw)?;
+            let len = usize::try_from(tobj.bytes).map_err(|_| ModelError::ShapeMismatch {
+                name: tobj.id.clone(),
+                detail: "tensor byte size overflows address space".into(),
+            })?;
             let keep = keep_host_bytes_for_prefix
                 .iter()
                 .any(|p| tobj.id.starts_with(p));
-            objects.push(LoadedTensorObject {
-                id: tobj.id.clone(),
-                geom,
-                device_buf: Some(dbuf),
-                host_pinned: None,
-                raw_bytes: keep.then_some(raw),
-                host_bytes: None,
-            });
+            if keep {
+                let raw = reader.read_object(ObjectHandle(idx))?;
+                let mut dbuf = DeviceBuffer::alloc(ctx, raw.len())?;
+                dbuf.copy_from_host(&raw)?;
+                objects.push(LoadedTensorObject {
+                    id: tobj.id.clone(),
+                    geom,
+                    device_buf: Some(dbuf),
+                    host_pinned: None,
+                    raw_bytes: Some(raw),
+                    host_bytes: None,
+                });
+            } else {
+                let dbuf = DeviceBuffer::alloc(ctx, len)?;
+                gpu_jobs.push(GpuUploadJob {
+                    obj_idx: idx,
+                    logical_offset: tobj.offset,
+                    bytes: tobj.bytes,
+                });
+                objects.push(LoadedTensorObject {
+                    id: tobj.id.clone(),
+                    geom,
+                    device_buf: Some(dbuf),
+                    host_pinned: None,
+                    raw_bytes: None,
+                    host_bytes: None,
+                });
+            }
         }
+        stream_upload_gpu_tensors(ctx, reader, gpu_jobs, &mut objects)?;
         Ok(Self {
             objects,
             lora_terms: HashMap::new(),
@@ -460,20 +485,4 @@ impl ArtifactWeightStore {
         self.bind(dir, name, expected_shape, expected_qtype)
             .map(Some)
     }
-}
-
-fn dtype_size_for_qtype(q: QType, name: &str) -> ModelResult<u64> {
-    use infernix_core::dtype::DType;
-    let dt = match q {
-        QType::Bf16 => DType::BF16,
-        QType::Fp32 => DType::FP32,
-        QType::Int32 => DType::I32,
-        _ => {
-            return Err(ModelError::ShapeMismatch {
-                name: name.to_owned(),
-                detail: format!("non-element-addressable qtype {q:?}"),
-            });
-        }
-    };
-    Ok(dtype_size(dt) as u64)
 }

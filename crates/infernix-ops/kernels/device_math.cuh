@@ -34,27 +34,42 @@ __device__ __forceinline__ u16 f32_to_fp16_rn(float x) {
     return out;
 }
 
+__device__ __forceinline__ float bf16_lo_to_f32(u32 packed) {
+    return __uint_as_float((packed & 0xFFFFu) << 16);
+}
+
+__device__ __forceinline__ float bf16_hi_to_f32(u32 packed) {
+    return __uint_as_float(packed & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ u32 f32x2_to_bf16x2(float lo, float hi) {
+    u32 out;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
+    return out;
+}
+
+// Returns 2.0f * e2m1(code) bit-exactly using packed integer nibble LUT and FP32 sign bit.
+__device__ __forceinline__ float e2m1_2x_f32(u32 code) {
+    u32 d = (0xC8643210u >> ((code & 7u) << 2)) & 0xFu;
+    float v = (float)d;
+    return __uint_as_float(__float_as_uint(v) | ((code & 8u) << 28));
+}
+
 __device__ __forceinline__ float e2m1_to_f32(u32 code) {
-    const float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    float v = mag[code & 7u];
-    return (code & 8u) ? -v : v;
+    return e2m1_2x_f32(code) * 0.5f;
 }
 
 __device__ __forceinline__ float e4m3fn_to_f32(u8 word) {
+    u32 sign = ((u32)(word & 0x80u)) << 24;
     u32 exp = (word >> 3) & 0x0Fu;
     u32 frac = word & 0x07u;
-    float sign = (word & 0x80u) ? -1.0f : 1.0f;
-    if (exp == 0u) {
-        if (frac == 0u) {
-            return (word & 0x80u) ? -0.0f : 0.0f;
-        }
-        return sign * ldexpf((float)frac, -9);
-    }
-    return sign * (1.0f + (float)frac * 0.125f) * ldexpf(1.0f, (int)exp - 7);
+    u32 normal_bits = ((exp + 120u) << 23) | (frac << 20);
+    u32 sub_bits = __float_as_uint((float)frac * 0.001953125f);
+    return __uint_as_float(sign | ((exp == 0u) ? sub_bits : normal_bits));
 }
 
 __device__ __forceinline__ float ue8m0_to_f32(u8 word) {
-    return ldexpf(1.0f, (int)word - 127);
+    return (word == 0u) ? __uint_as_float(0x00400000u) : __uint_as_float(((u32)word) << 23);
 }
 
 __device__ __forceinline__ float silu_f32(float x) {

@@ -47,7 +47,9 @@ impl DeviceBuffer {
         }
         let drv = CudaDriver::global()?;
         let rc = unsafe { (drv.cu_memset_d8)(self.ptr, 0, self.bytes) };
-        drv.check(rc, "cuMemsetD8_v2")
+        drv.check(rc, "cuMemsetD8_v2")?;
+        let sync = unsafe { (drv.cu_stream_synchronize)(ptr::null_mut()) };
+        drv.check(sync, "cuStreamSynchronize(0)")
     }
 
     /// Zeroes the entire allocation asynchronously on `stream`.
@@ -75,7 +77,9 @@ impl DeviceBuffer {
         let drv = CudaDriver::global()?;
         let rc =
             unsafe { (drv.cu_memcpy_h_to_d)(self.ptr, src.as_ptr().cast::<c_void>(), src.len()) };
-        drv.check(rc, "cuMemcpyHtoD_v2")
+        drv.check(rc, "cuMemcpyHtoD_v2")?;
+        let sync = unsafe { (drv.cu_stream_synchronize)(ptr::null_mut()) };
+        drv.check(sync, "cuStreamSynchronize(0)")
     }
 
     /// Copies `dst.len()` bytes synchronously from `self` to host slice `dst`.
@@ -97,18 +101,22 @@ impl DeviceBuffer {
         drv.check(rc, "cuMemcpyDtoH_v2")
     }
 
-    /// Copies `bytes` asynchronously from `src` pinned/host memory on `stream`.
+    /// Copies `src` asynchronously from host memory into `self` starting at `dst_offset` on `stream`.
     ///
     /// # Safety
     /// If `src` is not page-locked, the caller must keep it valid until `stream` completes.
-    pub unsafe fn copy_from_host_async(
+    pub unsafe fn copy_from_host_at_async(
         &mut self,
+        dst_offset: usize,
         src: &[u8],
         stream: &CudaStream,
     ) -> CoreResult<()> {
-        if src.len() > self.bytes {
+        let end = dst_offset
+            .checked_add(src.len())
+            .ok_or(CoreError::Overflow("async H2D dst_offset"))?;
+        if end > self.bytes {
             return Err(CoreError::InvalidArgument(format!(
-                "async H2D copy ({} B) exceeds DeviceBuffer ({} B)",
+                "async H2D copy ({dst_offset} + {} B) exceeds DeviceBuffer ({} B)",
                 src.len(),
                 self.bytes
             )));
@@ -119,13 +127,26 @@ impl DeviceBuffer {
         let drv = CudaDriver::global()?;
         let rc = unsafe {
             (drv.cu_memcpy_h_to_d_async)(
-                self.ptr,
+                self.ptr + dst_offset as u64,
                 src.as_ptr().cast::<c_void>(),
                 src.len(),
                 stream.raw(),
             )
         };
         drv.check(rc, "cuMemcpyHtoDAsync_v2")
+    }
+
+    /// Copies `bytes` asynchronously from `src` pinned/host memory on `stream`.
+    ///
+    /// # Safety
+    /// If `src` is not page-locked, the caller must keep it valid until `stream` completes.
+    pub unsafe fn copy_from_host_async(
+        &mut self,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> CoreResult<()> {
+        // SAFETY: Forwarded directly with `dst_offset = 0` to `copy_from_host_at_async`.
+        unsafe { self.copy_from_host_at_async(0, src, stream) }
     }
 
     /// Copies `dst.len()` bytes asynchronously to host slice `dst` on `stream`.

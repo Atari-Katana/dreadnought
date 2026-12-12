@@ -171,6 +171,9 @@ fn maybe_open_browser(addr: SocketAddr, enabled: bool) {
 }
 
 fn run_launcher() -> Result<(), String> {
+    if let Err(e) = infernix_core::tuning::load_and_install_default_profile(None) {
+        eprintln!("warning: tuning profile load failed: {e}");
+    }
     let args: Vec<String> = std::env::args().collect();
     let argv0 = args
         .first()

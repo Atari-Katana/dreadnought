@@ -329,11 +329,14 @@ pub(crate) fn propose_block(
     );
     let [res, norm, att_in, out_b, bn] = bfs(ex, w * h)?;
     let ([q, ao], [kb, vb]) = (bfs(ex, w * qw)?, bfs(ex, w * kw)?);
+    let db = infernix_core::tuning::active_tuning()
+        .models
+        .drafter_block_threads;
     if let DrafterTailWeights::DSpark { mask_embedding, .. } = &bw.tail {
         let r0 = ex.alloc_bf16(h)?;
         emb(ex, temb, &[anchor], &r0, [h, v])?;
         ex.scatter_2d(&r0, &res, 1, h, w * h, 0)?;
-        krun!(ex, "dspark_fill_mask_bf16", (w * h).div_ceil(256) as u32, 256; pm = mask_embedding.direct_ptr()?, pr = res.as_device_ptr(), wi = w as i32, hi = h as i32);
+        krun!(ex, "dspark_fill_mask_bf16", (w * h).div_ceil(db as usize) as u32, db; pm = mask_embedding.direct_ptr()?, pr = res.as_device_ptr(), wi = w as i32, hi = h as i32);
     } else {
         let mut ids = vec![c.mask_token_id as i32; w];
         ids[0] = anchor;
@@ -363,7 +366,7 @@ pub(crate) fn propose_block(
         if let Some(cv) = &l.attention_conv {
             rms(ex, &res, &l.input_norm, &norm, w, h, eps)?;
             ex.project(&cv.kernel_projection, &norm, w, &d_b)?;
-            krun!(ex, "dflash_conv_op_bf16", (w * h).div_ceil(256) as u32, 256; px = norm.as_device_ptr(), pb = cv.base_kernel.direct_ptr()?, pd = d_b.as_device_ptr(), py = att_in.as_device_ptr(), wi = w as i32, hi = h as i32, kci = kc as i32, gi = groups as i32, md = 0i32);
+            krun!(ex, "dflash_conv_op_bf16", (w * h).div_ceil(db as usize) as u32, db; px = norm.as_device_ptr(), pb = cv.base_kernel.direct_ptr()?, pd = d_b.as_device_ptr(), py = att_in.as_device_ptr(), wi = w as i32, hi = h as i32, kci = kc as i32, gi = groups as i32, md = 0i32);
         } else if m.kind != DrafterKind::DSpine {
             rms(ex, &res, &l.input_norm, &att_in, w, h, eps)?;
         }
@@ -392,15 +395,15 @@ pub(crate) fn propose_block(
             0
         };
         let kv = &st.kv_layers[li];
-        krun!(ex, "paged_block_attend_bf16", (w * nh * 32).div_ceil(256) as u32, 256; pq = q.as_device_ptr(), pkc = kv.k_cache.as_device_ptr(), pvc = kv.v_cache.as_device_ptr(), ppt = kv.page_table_i32.as_device_ptr(), pkb = kb.as_device_ptr(), pvb = vb.as_device_ptr(), po = ao.as_device_ptr(), cl = st.ctx_len as u32, wu = w as u32, nhu = nh as u32, nkvu = nkv as u32, hdu = hd as u32, sc = 1.0f32 / (hd as f32).sqrt(), wiu = win, csl = i32::from(c.causal));
+        krun!(ex, "paged_block_attend_bf16", (w * nh * 32).div_ceil(db as usize) as u32, db; pq = q.as_device_ptr(), pkc = kv.k_cache.as_device_ptr(), pvc = kv.v_cache.as_device_ptr(), ppt = kv.page_table_i32.as_device_ptr(), pkb = kb.as_device_ptr(), pvb = vb.as_device_ptr(), po = ao.as_device_ptr(), cl = st.ctx_len as u32, wu = w as u32, nhu = nh as u32, nkvu = nkv as u32, hdu = hd as u32, sc = 1.0f32 / (hd as f32).sqrt(), wiu = win, csl = i32::from(c.causal));
         ex.project(&a.output, &ao, w, &out_b)?;
         if let (Some(acv), Some(mcv)) = (&l.attention_conv, &l.mlp_conv) {
-            krun!(ex, "dflash_conv_op_bf16", (w * h).div_ceil(256) as u32, 256; px = out_b.as_device_ptr(), pb = acv.base_kernel.direct_ptr()?, pd = d_b.as_device_ptr(), py = res.as_device_ptr(), wi = w as i32, hi = h as i32, kci = kc as i32, gi = groups as i32, md = 1i32);
+            krun!(ex, "dflash_conv_op_bf16", (w * h).div_ceil(db as usize) as u32, db; px = out_b.as_device_ptr(), pb = acv.base_kernel.direct_ptr()?, pd = d_b.as_device_ptr(), py = res.as_device_ptr(), wi = w as i32, hi = h as i32, kci = kc as i32, gi = groups as i32, md = 1i32);
             rms(ex, &res, &l.post_attention_norm, &norm, w, h, eps)?;
             ex.project(&mcv.kernel_projection, &norm, w, &d_b)?;
-            krun!(ex, "dflash_conv_op_bf16", (w * h).div_ceil(256) as u32, 256; px = norm.as_device_ptr(), pb = mcv.base_kernel.direct_ptr()?, pd = d_b.as_device_ptr(), py = att_in.as_device_ptr(), wi = w as i32, hi = h as i32, kci = kc as i32, gi = groups as i32, md = 0i32);
+            krun!(ex, "dflash_conv_op_bf16", (w * h).div_ceil(db as usize) as u32, db; px = norm.as_device_ptr(), pb = mcv.base_kernel.direct_ptr()?, pd = d_b.as_device_ptr(), py = att_in.as_device_ptr(), wi = w as i32, hi = h as i32, kci = kc as i32, gi = groups as i32, md = 0i32);
             swg(ex, &att_in, &l.mlp, w, ir, &out_b)?;
-            krun!(ex, "dflash_conv_op_bf16", (w * h).div_ceil(256) as u32, 256; px = out_b.as_device_ptr(), pb = mcv.base_kernel.direct_ptr()?, pd = d_b.as_device_ptr(), py = res.as_device_ptr(), wi = w as i32, hi = h as i32, kci = kc as i32, gi = groups as i32, md = 1i32);
+            krun!(ex, "dflash_conv_op_bf16", (w * h).div_ceil(db as usize) as u32, db; px = out_b.as_device_ptr(), pb = mcv.base_kernel.direct_ptr()?, pd = d_b.as_device_ptr(), py = res.as_device_ptr(), wi = w as i32, hi = h as i32, kci = kc as i32, gi = groups as i32, md = 1i32);
         } else {
             ex.residual_add(&res, &out_b, &res, w * h)?;
             rms(ex, &res, &l.post_attention_norm, &norm, w, h, eps)?;
@@ -420,7 +423,7 @@ pub(crate) fn propose_block(
             ex.project(bridge_proj, &codes, w, &packed)?;
             krun!(ex, "dspine_gate_msg_bf16", w as u32, 256; pp = packed.as_device_ptr(), pgb = gate_bias.direct_ptr()?, pst = sender_table.direct_ptr()?, pmg = msg.as_device_ptr(), anc = anchor, wi = w as i32, ri = br as i32, vi = v as i32);
             ex.project(l.bridge_write.as_ref().unwrap(), &msg, w, &out_b)?;
-            krun!(ex, "dspine_add_scaled_bf16", (w * h).div_ceil(256) as u32, 256; pr = res.as_device_ptr(), prm = rms_d.as_device_ptr(), pd = out_b.as_device_ptr(), wi = w as i32, hi = h as i32);
+            krun!(ex, "dspine_add_scaled_bf16", (w * h).div_ceil(db as usize) as u32, db; pr = res.as_device_ptr(), prm = rms_d.as_device_ptr(), pd = out_b.as_device_ptr(), wi = w as i32, hi = h as i32);
             let nxt = if li + 1 == bw.layers.len() {
                 &bw.final_norm
             } else {

@@ -175,7 +175,11 @@ pub async fn handle_chat_completions(
         .get("max_completion_tokens")
         .or_else(|| body.get("max_tokens"))
     {
-        None | Some(Value::Null) => 128,
+        None | Some(Value::Null) => {
+            infernix_core::tuning::active_tuning()
+                .serving
+                .default_max_completion_tokens
+        }
         Some(v) => v
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())

@@ -80,15 +80,25 @@ pub struct SpeculativeOptions {
 
 impl Default for SpeculativeOptions {
     fn default() -> Self {
+        let rt = &infernix_core::tuning::active_tuning().runtime;
+        let (backend, backend_auto) = match rt.spec_backend.as_str() {
+            "auto" => (SpeculativeBackend::None, true),
+            "mtp" => (SpeculativeBackend::Mtp, false),
+            "dflash" => (SpeculativeBackend::DFlash, false),
+            "dflash2" => (SpeculativeBackend::DFlash2, false),
+            "dspark" => (SpeculativeBackend::DSpark, false),
+            "dspine" => (SpeculativeBackend::DSpine, false),
+            _ => (SpeculativeBackend::None, false),
+        };
         Self {
-            backend: SpeculativeBackend::None,
-            backend_auto: false,
-            draft_tokens: 0,
+            backend,
+            backend_auto,
+            draft_tokens: rt.spec_draft_tokens,
             draft_tokens_auto: false,
             proposal_head: ProposalHead::Full,
             draft_model: None,
-            ngram_draft_tokens: 0,
-            ngram_min_match: 4,
+            ngram_draft_tokens: rt.spec_ngram_draft_tokens,
+            ngram_min_match: rt.spec_ngram_min_match,
         }
     }
 }
@@ -113,10 +123,11 @@ pub struct SamplingPreset {
 
 impl Default for SamplingPreset {
     fn default() -> Self {
+        let rt = &infernix_core::tuning::active_tuning().runtime;
         Self {
-            temperature: 0.7,
-            top_k: 20,
-            top_p: 0.8,
+            temperature: rt.sampling_default_temp,
+            top_k: rt.sampling_default_top_k,
+            top_p: rt.sampling_default_top_p,
             min_p: 0.0,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
@@ -248,25 +259,38 @@ pub struct EngineOptions {
 
 impl Default for EngineOptions {
     fn default() -> Self {
+        let rt = &infernix_core::tuning::active_tuning().runtime;
+        let kv_format = KvCacheStorage::parse_cli_name(&rt.default_kv_format)
+            .unwrap_or(KvCacheStorage::BFloat16);
+        let logits_dtype = if rt.default_logits_dtype.eq_ignore_ascii_case("bf16") {
+            LogitsDtype::Bf16
+        } else {
+            LogitsDtype::Fp32
+        };
+        let fast_paths = rt
+            .fast_paths
+            .iter()
+            .filter_map(|s| FastPath::parse(s))
+            .collect();
         Self {
             artifact_path: PathBuf::new(),
             device_ordinal: 0,
             purpose: EnginePurpose::Generation,
-            concurrency: 1,
-            decision_lanes: 0,
-            max_queued: 64,
-            prefill_chunk_size: 512,
+            concurrency: rt.concurrency,
+            decision_lanes: rt.decision_lanes,
+            max_queued: rt.max_queued,
+            prefill_chunk_size: rt.prefill_chunk_size,
             kv_capacity: KvCapacityPolicy::explicit_capacity(2048),
-            kv_format: KvCacheStorage::BFloat16,
+            kv_format,
             max_context_tokens: None,
-            ram_free_bytes: DEFAULT_RAM_FREE_BYTES,
-            host_cache_bytes: DEFAULT_HYBRID_HOST_CACHE_BYTES,
+            ram_free_bytes: rt.ram_free_bytes,
+            host_cache_bytes: rt.host_cache_bytes,
             prefix_cache_file: None,
             ssd_cache_dir: None,
             speculative: SpeculativeOptions::default(),
-            fast_paths: Vec::new(),
+            fast_paths,
             reproducible: false,
-            logits_dtype: LogitsDtype::Fp32,
+            logits_dtype,
             lora: None,
             ablate: None,
             apply_ablate_default: false,

@@ -1,14 +1,50 @@
 //! Logical weight bindings for Qwen3.5 Dense & MoE (`src/models/qwen3_5/load/text.cpp`).
 
+use std::path::Path;
+
+use infernix_artifact::ablate_sidecar::AblateSidecar;
+use infernix_artifact::peft_lora::PeftLoraAdapter;
+use infernix_artifact::reader::ArtifactReader;
 use infernix_artifact::schema::Directory;
+use infernix_core::cuda::CudaContext;
+use infernix_core::host_system::query_vram_budget;
 use infernix_core::weight::QType;
 
-use crate::ablate::AblateLayerCut;
+use crate::ablate::{AblateLayerCut, upload_ablate_cuts};
 use crate::error::ModelResult;
-use crate::gdn_layer::GdnWeights;
+use crate::forward_scratch::ForwardScratch;
+use crate::gdn_layer::{GdnLayerState, GdnWeights};
+use crate::kv_state::PagedKvLayer;
+use crate::load_options::LoadOptions;
 use crate::moe_dispatch::{ExpertWeights, SharedMoeBranch};
-use crate::qwen3_5_config::{FfnConfig, MixerKind, TextConfig};
+use crate::qwen3_5_config::{
+    FfnConfig, MixerKind, Qwen3_5Config, TextConfig, parse_qwen3_5_config,
+};
+use crate::qwen3_5_graph::DecodeGraphState;
+use crate::weight_placement::plan_text_weight_placement;
 use crate::weights_loader::{ArtifactWeightStore, DeviceWeight};
+
+/// Active GPU sequence state across all Qwen3.5 FullAttention and GDN layers.
+pub struct Qwen3_5State {
+    pub decode_graph: DecodeGraphState,
+    pub kv_layers: Vec<PagedKvLayer>,
+    pub gdn_layers: Vec<GdnLayerState>,
+    pub scratch: ForwardScratch,
+    pub past_len: usize,
+}
+
+impl Qwen3_5State {
+    pub fn reset(&mut self) -> ModelResult<()> {
+        self.past_len = 0;
+        for kv in &mut self.kv_layers {
+            kv.reset()?;
+        }
+        for g in &mut self.gdn_layers {
+            g.reset()?;
+        }
+        Ok(())
+    }
+}
 
 pub struct AttentionWeights {
     pub query: DeviceWeight,
@@ -220,4 +256,44 @@ pub fn bind_qwen3_5_weights(
         final_norm,
         layers,
     })
+}
+
+/// Loads artifact bundle from an open [`ArtifactReader`], plans placement, and binds Qwen3.5 weights.
+pub fn load_qwen3_5_bundle_from_reader(
+    ctx: &CudaContext,
+    reader: &ArtifactReader,
+    opts: &LoadOptions,
+) -> ModelResult<(Qwen3_5Config, ArtifactWeightStore, Qwen3_5Weights)> {
+    let dir = reader.directory();
+    let config = parse_qwen3_5_config(dir, opts)?;
+    let vram_free = query_vram_budget(ctx)
+        .map(|b| b.device_free)
+        .unwrap_or(u64::MAX);
+    let placement = plan_text_weight_placement(dir, vram_free, opts.vision, opts.embedding_host);
+    let skip: &[&str] = if opts.vision { &[] } else { &["vision/"] };
+    let host_id_storage = placement.embed_object_id.as_deref();
+    let host_ids: Vec<&str> = host_id_storage.into_iter().collect();
+    let mut store = ArtifactWeightStore::load_with_options(ctx, reader, &[], skip, &host_ids)?;
+    if let Some(lora_path) = &opts.lora {
+        let lora = PeftLoraAdapter::load(lora_path)?;
+        store.attach_peft_lora(ctx, &lora)?;
+    }
+    let cuts = if let Some(ab_path) = &opts.ablate {
+        let side = AblateSidecar::load(ab_path, Some(config.text.num_hidden_layers as usize))?;
+        upload_ablate_cuts(ctx, &side, config.text.num_hidden_layers as usize)?
+    } else {
+        Vec::new()
+    };
+    let weights = bind_qwen3_5_weights(&store, dir, &config.text, cuts)?;
+    Ok((config, store, weights))
+}
+
+/// Loads artifact, plans placement, attaches optional LoRA/Ablate, and binds Qwen3.5 weights.
+pub fn load_qwen3_5_bundle(
+    ctx: &CudaContext,
+    path: &Path,
+    opts: &LoadOptions,
+) -> ModelResult<(Qwen3_5Config, ArtifactWeightStore, Qwen3_5Weights)> {
+    let reader = ArtifactReader::open(path)?;
+    load_qwen3_5_bundle_from_reader(ctx, &reader, opts)
 }

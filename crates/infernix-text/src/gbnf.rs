@@ -1,6 +1,7 @@
 //! Incremental Earley byte-level recognizer over parsed [`GbnfGrammar`] rules.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use crate::error::{TextError, TextResult};
 use crate::gbnf_parse::{compile_alts, parse_gbnf_rules};
@@ -79,7 +80,7 @@ struct ChartSnapshot {
 /// Incremental Earley byte-level recognizer over [`GbnfGrammar`].
 #[derive(Debug, Clone)]
 pub struct GbnfMatcher {
-    grammar: GbnfGrammar,
+    grammar: Arc<GbnfGrammar>,
     charts: Vec<ChartSnapshot>,
     current: usize,
 }
@@ -87,6 +88,11 @@ pub struct GbnfMatcher {
 impl GbnfMatcher {
     /// Constructs a new matcher initialized at start state `0`.
     pub fn new(grammar: GbnfGrammar) -> Self {
+        Self::from_arc(Arc::new(grammar))
+    }
+
+    /// Constructs a new matcher sharing an already-compiled grammar behind an `Arc`.
+    pub fn from_arc(grammar: Arc<GbnfGrammar>) -> Self {
         let mut init = Vec::new();
         for &p in &grammar.by_lhs[grammar.root] {
             init.push(EarleyItem {
@@ -140,8 +146,59 @@ impl GbnfMatcher {
         true
     }
 
+    /// Returns a 256-entry lookup table indicating which next bytes can validly advance at `current`.
+    pub fn allowed_first_bytes(&self) -> [bool; 256] {
+        let mut allowed = [false; 256];
+        for &item in &self.charts[self.current].items {
+            let prod = &self.grammar.prods[item.prod];
+            if item.dot < prod.rhs.len() {
+                match &prod.rhs[item.dot] {
+                    Atom::TerminalByte(b) => allowed[*b as usize] = true,
+                    Atom::CharRange(ranges, negated) => {
+                        if *negated {
+                            for b in 0u8..=255 {
+                                let hit = ranges.iter().any(|&(lo, hi)| b >= lo && b <= hi);
+                                if !hit {
+                                    allowed[b as usize] = true;
+                                }
+                            }
+                        } else {
+                            for &(lo, hi) in ranges {
+                                for b in lo..=hi {
+                                    allowed[b as usize] = true;
+                                }
+                            }
+                        }
+                    }
+                    Atom::NonTerminal(_) => {}
+                }
+            }
+        }
+        allowed
+    }
+
     /// Probes whether `bytes` can validly extend the current recognizer state without committing.
     pub fn can_accept_bytes(&self, bytes: &[u8]) -> bool {
+        if let Some(&first) = bytes.first() {
+            let any_first = self.charts[self.current].items.iter().any(|&item| {
+                let prod = &self.grammar.prods[item.prod];
+                item.dot < prod.rhs.len() && atom_matches(&prod.rhs[item.dot], first)
+            });
+            if !any_first {
+                return false;
+            }
+        }
+        let mut cloned = self.clone();
+        cloned.accept_bytes(bytes)
+    }
+
+    /// Probes whether `bytes` can validly extend using a precomputed `allowed_first_bytes` filter.
+    pub fn can_accept_bytes_with_first(&self, bytes: &[u8], first_bytes: &[bool; 256]) -> bool {
+        if let Some(&first) = bytes.first()
+            && !first_bytes[first as usize]
+        {
+            return false;
+        }
         let mut cloned = self.clone();
         cloned.accept_bytes(bytes)
     }
@@ -197,24 +254,40 @@ impl GbnfMatcher {
                 }
             } else {
                 let completed_nt = prod.lhs;
-                let source_chart = if item.origin == pos {
-                    work.clone()
+                if item.origin == pos {
+                    let cur_len = work.len();
+                    for widx in 0..cur_len {
+                        let wait = work[widx];
+                        let wp = &self.grammar.prods[wait.prod];
+                        if wait.dot < wp.rhs.len()
+                            && let Atom::NonTerminal(nt) = wp.rhs[wait.dot]
+                            && nt == completed_nt
+                        {
+                            let adv = EarleyItem {
+                                prod: wait.prod,
+                                dot: wait.dot + 1,
+                                origin: wait.origin,
+                            };
+                            if seen.insert(adv) {
+                                work.push(adv);
+                            }
+                        }
+                    }
                 } else {
-                    self.charts[item.origin].items.clone()
-                };
-                for wait in source_chart {
-                    let wp = &self.grammar.prods[wait.prod];
-                    if wait.dot < wp.rhs.len()
-                        && let Atom::NonTerminal(nt) = wp.rhs[wait.dot]
-                        && nt == completed_nt
-                    {
-                        let adv = EarleyItem {
-                            prod: wait.prod,
-                            dot: wait.dot + 1,
-                            origin: wait.origin,
-                        };
-                        if seen.insert(adv) {
-                            work.push(adv);
+                    for &wait in &self.charts[item.origin].items {
+                        let wp = &self.grammar.prods[wait.prod];
+                        if wait.dot < wp.rhs.len()
+                            && let Atom::NonTerminal(nt) = wp.rhs[wait.dot]
+                            && nt == completed_nt
+                        {
+                            let adv = EarleyItem {
+                                prod: wait.prod,
+                                dot: wait.dot + 1,
+                                origin: wait.origin,
+                            };
+                            if seen.insert(adv) {
+                                work.push(adv);
+                            }
                         }
                     }
                 }

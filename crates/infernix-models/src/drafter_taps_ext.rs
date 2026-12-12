@@ -322,7 +322,7 @@ pub fn qwen4_forward_with_taps(
         m.config.vocab_size as usize,
         taps.len(),
     );
-    let r = TapRun::open(
+    let mut r = TapRun::open(
         &m.cache,
         ctx,
         stream,

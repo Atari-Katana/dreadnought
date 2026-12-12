@@ -16,7 +16,7 @@ use crate::lane_exec::{ActiveLane, decode_one_lane, init_active_lane, run_prefil
 pub use crate::lane_exec::{
     LogitsJob, LogitsTx, QueuedGeneration, ScoreJob, ScoreTx, WorkerQueue, WorkerShared,
 };
-use crate::model_program::{HostStateSnapshot, LoadedModel};
+use crate::model_program::{HostStateSnapshot, LaneState, LoadedModel};
 use crate::prefix_index::{PrefixCacheIndex, SnapshotKind, SnapshotRef};
 use crate::scheduler::{RequestSlotState, ScheduledRequest, Scheduler};
 use crate::speculative::{DraftCalibration, NgramProposer};
@@ -25,8 +25,6 @@ use crate::types::{
 };
 
 pub struct EngineWorkerState {
-    ctx: CudaContext,
-    stream: CudaStream,
     model: LoadedModel,
     opts: EngineOptions,
     max_seq: usize,
@@ -37,6 +35,10 @@ pub struct EngineWorkerState {
     ngram: NgramProposer,
     calibration: DraftCalibration,
     slots: Vec<Option<ActiveLane>>,
+    lane_pool: Vec<LaneState>,
+    // Drop device objects above before `stream` and `ctx` (Rust drops fields in declaration order).
+    stream: CudaStream,
+    ctx: CudaContext,
 }
 
 impl EngineWorkerState {
@@ -84,6 +86,7 @@ impl EngineWorkerState {
                             ngram,
                             calibration: DraftCalibration::default(),
                             slots,
+                            lane_pool: Vec::new(),
                         },
                         meta,
                     ))
@@ -160,6 +163,9 @@ impl EngineWorkerState {
             self.retire_finished();
             self.publish_slots_snapshot();
         }
+        let _ = self.stream.synchronize();
+        self.slots.clear();
+        self.lane_pool.clear();
     }
 
     fn publish_slots_snapshot(&self) {
@@ -255,6 +261,7 @@ impl EngineWorkerState {
                 &self.stream,
                 &self.model,
                 self.max_seq,
+                &mut self.lane_pool,
                 &mut self.prefix_index,
                 &self.snapshots,
                 &self.shared.stats,
@@ -287,6 +294,7 @@ impl EngineWorkerState {
                 self.scheduler.finished(a.sched.id);
                 self.shared.stats.lock().unwrap().cancelled_requests += 1;
                 let completion_tokens = a.generated.len() as u32;
+                self.lane_pool.push(a.lane_state);
                 let _ = a.done_tx.send(Ok(GenerationResult {
                     tokens: a.generated,
                     logprobs: a.logprobs,
@@ -410,27 +418,46 @@ impl EngineWorkerState {
                 FinishReason::Length
             };
 
-            let mut full = a.req.prompt_tokens.clone();
-            full.extend_from_slice(&a.generated);
-            self.ngram.ingest_history(&full);
+            self.ngram.ingest_history(&a.full_hist);
+            let min_p = infernix_core::tuning::active_tuning()
+                .runtime
+                .prefix_min_tokens
+                .max(2);
             if a.req.allow_prefix_reuse
-                && a.lane_state.past_len() >= 2
+                && a.lane_state.past_len() >= min_p
                 && let Ok(snap) = a.lane_state.capture_snapshot(&self.stream)
             {
-                let snap_len = snap.past_len.min(full.len());
-                if snap_len >= 2
+                let snap_len = snap.past_len.min(a.full_hist.len());
+                if snap_len >= min_p
                     && let Ok(sref) = self.prefix_index.publish_snapshot(
-                        &full[..snap_len],
+                        &a.full_hist[..snap_len],
                         &[],
                         SnapshotKind::Endpoint,
                         (snap_len.div_ceil(PAGED_KV_PAGE_SIZE as usize)).max(1) as u32,
                     )
                 {
+                    let now_ms = PrefixCacheIndex::now_epoch_ms();
+                    match finish_reason {
+                        FinishReason::ToolCalls => {
+                            self.prefix_index.hold_for_tool_call(sref, now_ms);
+                        }
+                        FinishReason::Stop => {
+                            if a.req.compiled_grammar.is_some()
+                                || !a.req.stop.stop_sequences.is_empty()
+                            {
+                                self.prefix_index.hold_for_tool_call(sref, now_ms);
+                            } else {
+                                self.prefix_index.hold_for_next_turn(sref, now_ms);
+                            }
+                        }
+                        _ => {}
+                    }
                     self.snapshots.insert(sref, snap);
                 }
             }
 
             self.shared.stats.lock().unwrap().completed_requests += 1;
+            self.lane_pool.push(a.lane_state);
             let _ = a.done_tx.send(Ok(GenerationResult {
                 tokens: a.generated,
                 logprobs: a.logprobs,

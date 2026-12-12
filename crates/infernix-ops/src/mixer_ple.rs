@@ -8,7 +8,7 @@ use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
 use crate::error::{OpsError, OpsResult};
 use crate::kernel_cache::{KernelCache, grid_1d};
 use crate::linear_tc::to_u32;
-use crate::mixer_proj::{BLOCK, KERNEL_SRC, MOD_NAME, align_up_256, checked_bf16_bytes};
+use crate::mixer_proj::{KERNEL_SRC, MOD_NAME, align_up_256, block, checked_bf16_bytes};
 
 /// Decodes FP8 E4M3FN PLE n-gram rows `rows_u8[tokens, heads, width]` with scalar BF16 `scale`
 /// into `out_bf16[tokens, heads * width]`.
@@ -39,8 +39,8 @@ pub fn ple_embed_fp8(
     // SAFETY: Valid `total_elems` FP8 bytes and BF16 output.
     unsafe {
         func.launch(
-            [grid_1d(total_elems, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total_elems, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -140,7 +140,7 @@ pub fn ple_project(
     unsafe {
         gate_fn.launch(
             [gate_grid_x, 1, 1],
-            [BLOCK, 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut gate_params,
@@ -167,8 +167,8 @@ pub fn ple_project(
     // SAFETY: Valid `[tokens, channels]` gated/norm/residual and `[kernel_size, channels]` conv_weight.
     unsafe {
         conv_fn.launch(
-            [grid_1d(total_elems, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total_elems, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut conv_params,

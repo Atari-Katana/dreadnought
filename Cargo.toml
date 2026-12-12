@@ -11,6 +11,7 @@ members = [
     "crates/infernix-product",
     "crates/infernix-serving",
     "crates/infernix-launcher-core",
+    "crates/infernix-autotune",
     "apps/infernix",
     "apps/infernix-serve",
     "apps/infernix-launcher",
@@ -42,6 +43,7 @@ infernix-runtime = { path = "crates/infernix-runtime" }
 infernix-product = { path = "crates/infernix-product" }
 infernix-serving = { path = "crates/infernix-serving" }
 infernix-launcher-core = { path = "crates/infernix-launcher-core" }
+infernix-autotune = { path = "crates/infernix-autotune" }
 
 axum = "0.8"
 base64 = "0.22"

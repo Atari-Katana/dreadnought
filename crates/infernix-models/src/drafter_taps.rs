@@ -10,6 +10,7 @@ use infernix_ops::stream_mix::{block_residual_mix_bf16, broadcast_streams_bf16, 
 use crate::drafter_kernels::run_gated_attn;
 pub use crate::drafter_taps_ext::{inkling2_forward_with_taps, qwen4_forward_with_taps};
 use crate::error::{ModelError, ModelResult};
+use crate::forward_scratch::ForwardScratch;
 use crate::gdn_layer::{GdnLayerState, GdnRunDims, GdnWeights, run_gdn_layer};
 use crate::gpu_exec::GpuExec;
 use crate::inkling2_weights::MessageGateWeights;
@@ -32,6 +33,7 @@ pub struct TargetTapOutput {
 pub(crate) struct TapRun<'a> {
     pub(crate) ex: GpuExec<'a>,
     pub(crate) pos: DeviceBuffer,
+    pub(crate) scratch: ForwardScratch,
     pub(crate) past: usize,
     pub(crate) t: usize,
     pub(crate) h: usize,
@@ -55,6 +57,7 @@ impl<'a> TapRun<'a> {
         Ok(Self {
             ex,
             pos: ex.upload_i32(&pos_v)?,
+            scratch: ForwardScratch::new(ctx)?,
             past,
             t,
             h,
@@ -166,14 +169,23 @@ impl<'a> TapRun<'a> {
     }
 
     pub(crate) fn gdn(
-        &self,
+        &mut self,
         kv: &mut GdnLayerState,
         gw: &GdnWeights,
         x: &DeviceBuffer,
         d: GdnRunDims,
         o: &DeviceBuffer,
     ) -> ModelResult<()> {
-        run_gdn_layer(self.ex, gw, kv, d, x, self.t, o)
+        run_gdn_layer(
+            self.ex,
+            gw,
+            kv,
+            &mut self.scratch,
+            d,
+            x.as_device_ptr(),
+            self.t,
+            o.as_device_ptr(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -286,7 +298,7 @@ pub fn qwen3_5_forward_with_taps(
     }
     let (c, t) = (&m.config.text, toks.len());
     let (h, v) = (c.hidden_size as usize, c.vocab_size as usize);
-    let r = TapRun::open(
+    let mut r = TapRun::open(
         &m.cache,
         ctx,
         stream,

@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
+use infernix_core::tuning::with_active_tuning;
 use infernix_core::weight::WeightGeometry;
 
 use crate::error::{OpsError, OpsResult};
@@ -14,13 +15,23 @@ use crate::stream_mix::{hc_gates_bf16, hc_mix_collapse_bf16};
 
 pub use crate::mixer_ple::{ple_embed_fp8, ple_project, ple_project_scratch_bytes};
 
-pub(crate) const KERNEL_SRC: &str = include_str!("../kernels/mixer_proj.cu");
+pub(crate) const KERNEL_SRC: &str = concat!(
+    include_str!("../kernels/quant_dot.cuh"),
+    "\n",
+    include_str!("../kernels/quant_dot_nvfp4.cuh"),
+    "\n",
+    include_str!("../kernels/mixer_proj.cu")
+);
 pub(crate) const MOD_NAME: &str = "mixer_proj.cu";
-pub(crate) const BLOCK: u32 = 256;
+
+pub(crate) fn block() -> u32 {
+    with_active_tuning(|t| t.ops.mixer_block_threads)
+}
 
 pub(crate) fn align_up_256(n: usize) -> OpsResult<usize> {
-    n.checked_add(255)
-        .map(|v| (v / 256) * 256)
+    let align = with_active_tuning(|t| t.ops.mixer_scratch_alignment.max(16));
+    n.checked_add(align - 1)
+        .map(|v| (v / align) * align)
         .ok_or_else(|| OpsError::InvalidShape("scratch size overflow".into()))
 }
 
@@ -30,11 +41,8 @@ pub(crate) fn checked_bf16_bytes(rows: usize, cols: usize, label: &str) -> OpsRe
         .ok_or_else(|| OpsError::InvalidShape(format!("{label}: size overflow")))
 }
 
-fn append_quant_params(
-    params: &mut Vec<*mut c_void>,
-    qp: &mut crate::linear_tc::QuantKernelParams,
-) {
-    params.extend([
+fn write_quant_params(dst: &mut [*mut c_void; 10], qp: &mut crate::linear_tc::QuantKernelParams) {
+    *dst = [
         (&mut qp.quant_kind as *mut u32).cast(),
         (&mut qp.bits as *mut u32).cast(),
         (&mut qp.group_size as *mut u32).cast(),
@@ -45,7 +53,7 @@ fn append_quant_params(
         (&mut qp.scale_row_bytes as *mut u64).cast(),
         (&mut qp.coeff_offset as *mut u64).cast(),
         (&mut qp.flag_arg as *mut i32).cast(),
-    ]);
+    ];
 }
 
 fn warp_grid_x(m_rows: usize, n_rows: usize) -> OpsResult<u32> {
@@ -55,7 +63,7 @@ fn warp_grid_x(m_rows: usize, n_rows: usize) -> OpsResult<u32> {
     let threads = warps
         .checked_mul(32)
         .ok_or_else(|| OpsError::InvalidShape("thread count overflow".into()))?;
-    u32::try_from(threads.div_ceil(BLOCK as usize).max(1))
+    u32::try_from(threads.div_ceil(block() as usize).max(1))
         .ok()
         .filter(|&g| g <= i32::MAX as u32)
         .ok_or_else(|| OpsError::InvalidShape("grid_x exceeds CUDA limit".into()))
@@ -116,7 +124,8 @@ pub fn attn_input_proj(
     let func = module.function("attn_input_proj_kernel")?;
     let (mut px, mut pw, mut pq, mut pk, mut pg, mut pv) =
         (x_bf16, weight_ptr, q_out, k_out, gate_out, v_out);
-    let mut params: Vec<*mut c_void> = vec![
+    let mut params: [*mut c_void; 22] = [std::ptr::null_mut(); 22];
+    params[..12].copy_from_slice(&[
         (&mut px as *mut CUdeviceptr).cast(),
         (&mut pw as *mut CUdeviceptr).cast(),
         (&mut pq as *mut CUdeviceptr).cast(),
@@ -129,10 +138,12 @@ pub fn attn_input_proj(
         (&mut gr_u32 as *mut u32).cast(),
         (&mut vr_u32 as *mut u32).cast(),
         (&mut k_u32 as *mut u32).cast(),
-    ];
-    append_quant_params(&mut params, &mut qp);
+    ]);
+    let mut qp_ptrs = [std::ptr::null_mut(); 10];
+    write_quant_params(&mut qp_ptrs, &mut qp);
+    params[12..].copy_from_slice(&qp_ptrs);
     // SAFETY: Caller supplies valid `[m_rows, K]` BF16 input, parent weight, and split outputs.
-    unsafe { func.launch([grid_x, 1, 1], [BLOCK, 1, 1], 0, stream, &mut params) }?;
+    unsafe { func.launch([grid_x, 1, 1], [block(), 1, 1], 0, stream, &mut params) }?;
     Ok(())
 }
 
@@ -177,7 +188,8 @@ pub fn gdn_input_proj(
     let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
     let func = module.function("gdn_input_proj_kernel")?;
     let (mut px, mut pw, mut pqkv, mut pz) = (x_bf16, weight_ptr, qkv_out, z_out);
-    let mut params: Vec<*mut c_void> = vec![
+    let mut params: [*mut c_void; 18] = [std::ptr::null_mut(); 18];
+    params[..8].copy_from_slice(&[
         (&mut px as *mut CUdeviceptr).cast(),
         (&mut pw as *mut CUdeviceptr).cast(),
         (&mut pqkv as *mut CUdeviceptr).cast(),
@@ -186,10 +198,12 @@ pub fn gdn_input_proj(
         (&mut qkv_u32 as *mut u32).cast(),
         (&mut z_u32 as *mut u32).cast(),
         (&mut k_u32 as *mut u32).cast(),
-    ];
-    append_quant_params(&mut params, &mut qp);
+    ]);
+    let mut qp_ptrs = [std::ptr::null_mut(); 10];
+    write_quant_params(&mut qp_ptrs, &mut qp);
+    params[8..].copy_from_slice(&qp_ptrs);
     // SAFETY: Caller supplies valid `[m_rows, K]` input, `[qkv_rows+z_rows, K]` weight, and outputs.
-    unsafe { func.launch([grid_x, 1, 1], [BLOCK, 1, 1], 0, stream, &mut params) }?;
+    unsafe { func.launch([grid_x, 1, 1], [block(), 1, 1], 0, stream, &mut params) }?;
     Ok(())
 }
 
@@ -241,7 +255,8 @@ pub fn gdn_gating_proj(
         g_out_f32,
         beta_out_f32,
     );
-    let mut params: Vec<*mut c_void> = vec![
+    let mut params: [*mut c_void; 19] = [std::ptr::null_mut(); 19];
+    params[..9].copy_from_slice(&[
         (&mut px as *mut CUdeviceptr).cast(),
         (&mut pw as *mut CUdeviceptr).cast(),
         (&mut pal as *mut CUdeviceptr).cast(),
@@ -251,10 +266,12 @@ pub fn gdn_gating_proj(
         (&mut m_u32 as *mut u32).cast(),
         (&mut h_u32 as *mut u32).cast(),
         (&mut k_u32 as *mut u32).cast(),
-    ];
-    append_quant_params(&mut params, &mut qp);
+    ]);
+    let mut qp_ptrs = [std::ptr::null_mut(); 10];
+    write_quant_params(&mut qp_ptrs, &mut qp);
+    params[9..].copy_from_slice(&qp_ptrs);
     // SAFETY: Caller supplies valid `[m_rows, K]` input, `[2*heads, K]` weight, and `[m_rows, heads]` outputs.
-    unsafe { func.launch([grid_x, 1, 1], [BLOCK, 1, 1], 0, stream, &mut params) }?;
+    unsafe { func.launch([grid_x, 1, 1], [block(), 1, 1], 0, stream, &mut params) }?;
     Ok(())
 }
 
@@ -367,7 +384,7 @@ pub fn hyper_connection_mix(
     unsafe {
         norm_fn.launch(
             [norm_grid_x, 1, 1],
-            [BLOCK, 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut norm_params,

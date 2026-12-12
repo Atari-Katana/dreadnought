@@ -11,7 +11,7 @@ extern "C" __global__ void direction_cut_bf16_kernel(
     if (t >= tokens) {
         return;
     }
-    __shared__ float warp_sums[8];
+    __shared__ float warp_sums[32];
     float local = 0.0f;
     u64 row_off = (u64)t * hidden;
     for (u32 h = threadIdx.x; h < hidden; h += blockDim.x) {

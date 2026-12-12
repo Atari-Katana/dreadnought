@@ -13,20 +13,58 @@ use infernix_core::host_system::{host_memory_snapshot, query_vram_budget};
 use infernix_models::load_options::LoadOptions;
 use infernix_models::registry::architecture_name;
 
-use crate::engine_worker::{
-    EngineWorkerState, LogitsJob, QueuedGeneration, ScoreJob, WorkerQueue, WorkerShared,
-};
+use crate::engine_worker::EngineWorkerState;
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::kv_capacity::{
     SequenceCapacityCurve, plan_ram_totals, planned_start_device_bytes, resolve_kv_capacity,
 };
-use crate::lane_exec::TokenCallback;
 use crate::model_program::inspect_artifact_metadata;
 use crate::types::{
     EngineOptions, EnginePlan, EnginePlanGpu, EnginePlanRam, EnginePlanVram, GenerationRequest,
-    GenerationResult, MAX_CONCURRENCY, ModelMetadata, RuntimeStats, ScoreOptions, ScoreResult,
-    SlotSnapshot,
+    GenerationResult, GenerationTokenEvent, MAX_CONCURRENCY, ModelMetadata, RuntimeStats,
+    ScoreOptions, ScoreResult, SlotSnapshot,
 };
+
+pub type TokenCallback = Box<dyn FnMut(GenerationTokenEvent) + Send>;
+pub type CompletionTx = std::sync::mpsc::Sender<RuntimeResult<GenerationResult>>;
+pub type ScoreTx = std::sync::mpsc::Sender<RuntimeResult<ScoreResult>>;
+pub type LogitsTx = std::sync::mpsc::Sender<RuntimeResult<Vec<f32>>>;
+
+pub struct QueuedGeneration {
+    pub id: u64,
+    pub admission_bypasses: u32,
+    pub req: GenerationRequest,
+    pub cancelled: Arc<AtomicBool>,
+    pub on_token: Option<TokenCallback>,
+    pub done_tx: CompletionTx,
+}
+
+pub struct ScoreJob {
+    pub tokens: Vec<i32>,
+    pub first_target: usize,
+    pub apply_ablate: bool,
+    pub done_tx: ScoreTx,
+}
+
+pub struct LogitsJob {
+    pub tokens: Vec<i32>,
+    pub apply_ablate: bool,
+    pub done_tx: LogitsTx,
+}
+
+pub struct WorkerQueue {
+    pub stopping: bool,
+    pub fresh: VecDeque<QueuedGeneration>,
+    pub score_jobs: VecDeque<ScoreJob>,
+    pub logits_jobs: VecDeque<LogitsJob>,
+}
+
+pub struct WorkerShared {
+    pub queue: Mutex<WorkerQueue>,
+    pub cv: Condvar,
+    pub stats: Mutex<RuntimeStats>,
+    pub slots_snapshot: Mutex<Vec<SlotSnapshot>>,
+}
 
 pub struct GenerationHandle {
     pub request_id: u64,
@@ -138,17 +176,21 @@ impl Engine {
                     0,
                 ));
 
+        let rt_tun = infernix_core::tuning::active_tuning().runtime.clone();
         let curve = SequenceCapacityCurve {
             main_page_tokens: 64,
             minimum_main_page_groups: 1,
             maximum_main_page_groups: (meta.max_position_embeddings / 64).max(1),
-            minimum_device_reservation_bytes: (16 << 20) + gdn_state_bytes,
+            minimum_device_reservation_bytes: (rt_tun.min_device_reservation_bytes as usize)
+                + gdn_state_bytes,
             bytes_per_additional_main_page_group: kv_page_group_bytes,
         };
         let planned_dev_weights = planned_start_device_bytes(&[placement.device_bytes]);
-        let free_after_weights =
-            (vram_snap.device_free as usize).saturating_sub(planned_dev_weights as usize);
-        let headroom = 64usize << 20;
+        let budget_margin = infernix_core::host_system::past_budget_margin_bytes() as usize;
+        let free_after_weights = (vram_snap.device_free as usize)
+            .saturating_sub(planned_dev_weights as usize)
+            .saturating_sub(budget_margin);
+        let headroom = rt_tun.auto_kv_headroom_bytes as usize;
 
         let mut plan = EnginePlan {
             arch: Some(architecture_name(meta.arch).to_owned()),
@@ -195,13 +237,14 @@ impl Engine {
     }
 
     /// Loads model weights on the CUDA worker thread and starts the scheduling/decode loop.
-    pub fn start(opts: EngineOptions) -> RuntimeResult<Self> {
+    pub fn start(mut opts: EngineOptions) -> RuntimeResult<Self> {
         if opts.concurrency == 0 || opts.concurrency > MAX_CONCURRENCY {
             return Err(RuntimeError::InvalidOptions(format!(
                 "concurrency must be in 1..={MAX_CONCURRENCY}, got {}",
                 opts.concurrency
             )));
         }
+        opts.decision_lanes = opts.decision_lanes.min(opts.concurrency.saturating_sub(1));
         if opts.max_queued == 0 {
             return Err(RuntimeError::InvalidOptions(
                 "max_queued must be >= 1".into(),
@@ -239,7 +282,11 @@ impl Engine {
             Some(m) => m as usize,
             None => match opts.kv_capacity.mode {
                 crate::types::KvCapacityMode::Explicit => opts.kv_capacity.explicit_tokens as usize,
-                crate::types::KvCapacityMode::Automatic => 4096,
+                crate::types::KvCapacityMode::Automatic => {
+                    infernix_core::tuning::active_tuning()
+                        .runtime
+                        .kv_auto_max_context_fallback as usize
+                }
             },
         };
         let (handle, metadata) =

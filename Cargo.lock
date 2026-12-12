@@ -722,6 +722,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "infernix-autotune"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "infernix-artifact",
+ "infernix-core",
+ "infernix-launcher-core",
+ "infernix-media",
+ "infernix-models",
+ "infernix-ops",
+ "infernix-product",
+ "infernix-runtime",
+ "infernix-serving",
+ "infernix-text",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "infernix-certify"
 version = "0.1.0"
 dependencies = [
@@ -743,7 +765,10 @@ dependencies = [
  "libc",
  "libloading",
  "parking_lot",
+ "serde",
+ "serde_json",
  "thiserror",
+ "toml",
  "xxhash-rust",
 ]
 
@@ -915,6 +940,7 @@ dependencies = [
  "half",
  "hex",
  "infernix-artifact",
+ "infernix-autotune",
  "infernix-core",
  "infernix-models",
  "infernix-ops",

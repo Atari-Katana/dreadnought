@@ -176,8 +176,12 @@ fn upstream_stream_with_usage(
                 Ok(bytes) => {
                     if let Ok(s) = std::str::from_utf8(&bytes) {
                         tail.push_str(s);
-                        if tail.len() > 8192 {
-                            let drop_n = tail.len() - 4096;
+                        let cap = infernix_core::tuning::active_tuning()
+                            .launcher
+                            .sse_usage_tail_cap
+                            .max(256);
+                        if tail.len() > cap {
+                            let drop_n = tail.len() - (cap / 2);
                             tail.drain(..drop_n);
                         }
                     }
@@ -232,7 +236,11 @@ fn record_activity(
 ) {
     let mut act = app.activity.lock().unwrap();
     let next_id = act.back().map_or(1, |a| a.id + 1);
-    if act.len() >= 200 {
+    let cap = infernix_core::tuning::active_tuning()
+        .launcher
+        .activity_cap
+        .max(1);
+    while act.len() >= cap {
         act.pop_front();
     }
     act.push_back(ProxyActivityEntry {

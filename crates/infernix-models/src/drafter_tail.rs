@@ -155,14 +155,17 @@ pub(crate) fn run_tail(
                 Vec::with_capacity(k),
                 Vec::new(),
             );
+            let db = infernix_core::tuning::active_tuning()
+                .models
+                .drafter_block_threads;
             for i in 0..k {
-                krun!(ex, "dspark_gru_in_bf16", (2 * r + 2 * h).div_ceil(256) as u32, 256; ps = s_b.as_device_ptr(), pe = markov_emb.direct_ptr()?, pf = hidden.as_device_ptr() + ((i * h * 2) as u64), pfr = fr_ptr, po = gi.as_device_ptr(), ptok = prev, ri = r as i32, hi = h as i32, vi = v as i32);
+                krun!(ex, "dspark_gru_in_bf16", (2 * r + 2 * h).div_ceil(db as usize) as u32, db; ps = s_b.as_device_ptr(), pe = markov_emb.direct_ptr()?, pf = hidden.as_device_ptr() + ((i * h * 2) as u64), pfr = fr_ptr, po = gi.as_device_ptr(), ptok = prev, ri = r as i32, hi = h as i32, vi = v as i32);
                 ex.project(markov_proj, &gi, 1, &u_b)?;
                 let (up, bp) = (u_b.as_device_ptr(), markov_proj_bias.direct_ptr()?);
                 add_bias_bf16(ex.cache, ex.ctx, ex.stream, up, bp, up, 1, 3 * r)?;
-                krun!(ex, "dspark_gru_state_bf16", r.div_ceil(256) as u32, 256; pu = up, ps = s_b.as_device_ptr(), pl = l_b.as_device_ptr(), ri = r as i32);
+                krun!(ex, "dspark_gru_state_bf16", r.div_ceil(db as usize) as u32, db; pu = up, ps = s_b.as_device_ptr(), pl = l_b.as_device_ptr(), ri = r as i32);
                 ex.project_f32(fold, &l_b, 1, &corr_b)?;
-                krun!(ex, "dspark_logits_f32", v.div_ceil(256) as u32, 256; pb = base_l.as_device_ptr() + ((i * v * 4) as u64), pc = corr_b.as_device_ptr(), pbi = fold_bias.direct_ptr()?, po = fin_l.as_device_ptr(), vi = v as i32, cap = c.softcap);
+                krun!(ex, "dspark_logits_f32", v.div_ceil(db as usize) as u32, db; pb = base_l.as_device_ptr() + ((i * v * 4) as u64), pc = corr_b.as_device_ptr(), pbi = fold_bias.direct_ptr()?, po = fin_l.as_device_ptr(), vi = v as i32, cap = c.softcap);
                 argmax_f32(
                     ex.cache,
                     ex.ctx,

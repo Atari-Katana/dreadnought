@@ -136,9 +136,12 @@ impl GateTable {
             self.touch(key);
             return;
         }
+        let max_entries = infernix_core::tuning::active_tuning()
+            .models
+            .ablate_gate_table_max_entries;
         self.map.insert(key, score);
         self.order.push_back(key);
-        while self.order.len() > Self::MAX_ENTRIES {
+        while self.order.len() > max_entries {
             if let Some(evicted) = self.order.pop_front() {
                 self.map.remove(&evicted);
             }
@@ -190,9 +193,12 @@ pub fn load_gate_scores(gate: &AblateGate, bytes: &[u8], table: &mut GateTable) 
     }
     let digest = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
     let count = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let max_entries = infernix_core::tuning::active_tuning()
+        .models
+        .ablate_gate_table_max_entries;
     if digest != gate_digest(gate)
         || count != ((bytes.len() - 16) / 16) as u64
-        || count > GateTable::MAX_ENTRIES as u64
+        || count > max_entries as u64
     {
         return 0;
     }

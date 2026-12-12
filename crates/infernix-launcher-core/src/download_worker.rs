@@ -128,25 +128,52 @@ pub(crate) async fn run_download_job(
         }
     }
 
-    let mut req = client
-        .get(&job.url)
-        .header("User-Agent", "infernix-launcher/0.1");
-    if !hf_token.trim().is_empty() {
-        req = req.bearer_auth(hf_token.trim());
-    }
-    if existing_len > 0 {
-        req = req.header("Range", format!("bytes={existing_len}-"));
-    }
+    let lt = infernix_core::tuning::active_tuning().launcher.clone();
+    let max_retries = lt.download_max_retries;
+    let base_backoff_ms = lt.download_retry_backoff_ms.max(50);
 
-    let mut resp = match req.send().await {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            set_failed(&jobs, &id, format!("HTTP {}", r.status()));
+    let mut resp_opt = None;
+    let mut last_err = String::new();
+    for attempt in 0..=max_retries {
+        if ctrl.cancelled.load(Ordering::Acquire) || ctrl.paused.load(Ordering::Acquire) {
             remove_control_if_current(&controls, &id, ctrl.generation);
             return;
         }
-        Err(e) => {
-            set_failed(&jobs, &id, e.to_string());
+        let mut req = client
+            .get(&job.url)
+            .header("User-Agent", "infernix-launcher/0.1");
+        if !hf_token.trim().is_empty() {
+            req = req.bearer_auth(hf_token.trim());
+        }
+        if existing_len > 0 {
+            req = req.header("Range", format!("bytes={existing_len}-"));
+        }
+        match req.send().await {
+            Ok(r) if r.status().is_success() => {
+                resp_opt = Some(r);
+                break;
+            }
+            Ok(r) => {
+                last_err = format!("HTTP {}", r.status());
+                let retryable = r.status().is_server_error() || r.status().as_u16() == 429;
+                if !retryable || attempt == max_retries {
+                    break;
+                }
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt == max_retries {
+                    break;
+                }
+            }
+        }
+        let delay = base_backoff_ms.saturating_mul(1u64 << attempt.min(6));
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
+    let mut resp = match resp_opt {
+        Some(r) => r,
+        None => {
+            set_failed(&jobs, &id, last_err);
             remove_control_if_current(&controls, &id, ctrl.generation);
             return;
         }
@@ -242,7 +269,11 @@ pub(crate) async fn run_download_job(
                 return;
             }
         };
-        let mut buf = vec![0u8; 64 * 1024];
+        let chunk_sz = infernix_core::tuning::active_tuning()
+            .launcher
+            .download_sha256_chunk_bytes
+            .max(4096);
+        let mut buf = vec![0u8; chunk_sz];
         loop {
             if ctrl.cancelled.load(Ordering::Acquire) {
                 let _ = fs::remove_file(&part_path);

@@ -97,3 +97,42 @@ pub fn default_model_dir() -> Option<PathBuf> {
         .parent()
         .map(Path::to_path_buf)
 }
+
+/// Loads and installs a tuning profile from `--tuning-profile` (if passed) or the default profile path.
+pub fn init_tuning_from_args(args: &[String]) -> crate::error::ProductResult<()> {
+    let mut explicit: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--tuning-profile" {
+            if let Some(val) = args.get(i + 1) {
+                explicit = Some(PathBuf::from(val));
+            }
+            i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--tuning-profile=") {
+            explicit = Some(PathBuf::from(val));
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    infernix_core::tuning::load_and_install_default_profile(explicit.as_deref())
+        .map_err(|e| crate::error::ProductError::InvalidArgument(e.to_string()))?;
+    Ok(())
+}
+
+/// Returns the formatted CLI help text for `infernix`.
+pub fn cli_usage_text(argv0: &str) -> String {
+    format!(
+        "usage: {argv0} [<model.infernix>] [options]\n\
+         default model: {DEFAULT_MODEL_FILENAME} (or set {DEFAULT_MODEL_ENV})\n\
+         options: --config FILE, --prompt TEXT, --messages JSON, --max-new N,\n\
+         --max-context N|auto, --kv-capacity N|auto, --kv-dtype DTYPE, --logits-dtype fp32|bf16,\n\
+         --prefill-chunk N, --device N, --spec NAME|auto, --draft-tokens N|auto,\n\
+         --ngram-draft-tokens N, --lora DIR, --ablate FILE, --dynamic-ablation on|off,\n\
+         --grammar FILE, --json-schema FILE, --regex PAT, --choice STR, --json-object,\n\
+         --temperature F, --top-k N, --top-p F, --min-p F, --presence-penalty F,\n\
+         --frequency-penalty F, --seed N, --greedy,\n\
+         --stop-token-id N, --stop-string S, --fast-path NAME, --no-fast-path NAME,\n\
+         --tuning-profile FILE, --reproducible, --raw-output, --print-token-ids, --log-colours on|off, --help",
+    )
+}

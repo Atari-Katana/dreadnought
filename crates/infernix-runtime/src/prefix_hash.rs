@@ -71,15 +71,16 @@ pub struct CacheCostModel {
 
 impl Default for CacheCostModel {
     fn default() -> Self {
+        let rt = &infernix_core::tuning::active_tuning().runtime;
         Self {
             chunk_seconds: 0.0,
-            chunk_tokens: 2048,
-            token_seconds: 1.0 / 4000.0,
+            chunk_tokens: rt.prefix_cost_chunk_tokens,
+            token_seconds: rt.prefix_cost_token_seconds,
             attention_pair_seconds: 0.0,
-            h2d_bytes_per_second: 50.0e9,
-            transfer_batch_seconds: 20.0e-6,
-            ssd_bytes_per_second: 2.0e9,
-            ssd_batch_seconds: 1.0e-3,
+            h2d_bytes_per_second: rt.prefix_cost_h2d_bps,
+            transfer_batch_seconds: rt.prefix_cost_transfer_batch_s,
+            ssd_bytes_per_second: rt.prefix_cost_ssd_bps,
+            ssd_batch_seconds: rt.prefix_cost_ssd_batch_s,
             call_route_fraction: 0.0,
         }
     }
@@ -183,10 +184,11 @@ pub struct TapPlannerConfig {
 
 impl Default for TapPlannerConfig {
     fn default() -> Self {
+        let rt = &infernix_core::tuning::active_tuning().runtime;
         Self {
-            max_new_taps: 8,
-            ladder_tokens: 4096,
-            min_gap_tokens: 1024,
+            max_new_taps: rt.prefix_tap_max_new,
+            ladder_tokens: rt.prefix_tap_ladder_tokens,
+            min_gap_tokens: rt.prefix_tap_min_gap_tokens,
         }
     }
 }

@@ -84,11 +84,12 @@ pub struct LoadOptions {
 
 impl Default for LoadOptions {
     fn default() -> Self {
+        let models = &infernix_core::tuning::active_tuning().models;
         Self {
             purpose: EnginePurpose::Generation,
             vision: false,
             vision_offload: false,
-            vision_max_merged_tokens: 32_768,
+            vision_max_merged_tokens: models.vision_max_merged_tokens,
             speculative: SpeculativeBackend::None,
             proposal_head: ProposalHead::Full,
             rope_yarn_factor: 1.0,
@@ -113,7 +114,7 @@ impl Default for LoadOptions {
             proposal_head_screen: false,
             lm_head_screen: false,
             screened_lm_head: false,
-            embedding_host: false,
+            embedding_host: models.force_embedding_host,
             mtp_expert_pool: false,
             pack_bf16: false,
             hc_q8_repack: false,

@@ -2,6 +2,9 @@
 //! GDSF eviction, queue/tool holds, and cost-ranked snapshot admission (`prefix_cache/prefix_index.*`).
 
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use infernix_core::tuning::active_tuning;
 
 use crate::error::{RuntimeError, RuntimeResult};
 use crate::prefix_hash::{
@@ -19,6 +22,7 @@ pub struct PrefixCacheIndex {
     snapshots: Vec<PrefixSnapshot>,
     free_snapshots: Vec<u32>,
     roots_by_hash: HashMap<(u32, u64), Vec<u32>>,
+    root_snapshots: Vec<u32>,
     queue_holds: Vec<u32>,
     inflation: f64,
     used_host_slabs: u32,
@@ -40,6 +44,7 @@ impl PrefixCacheIndex {
             snapshots: vec![PrefixSnapshot::default(); max_s],
             free_snapshots: (0..max_s as u32).rev().collect(),
             roots_by_hash: HashMap::new(),
+            root_snapshots: Vec::new(),
             queue_holds: Vec::new(),
             inflation: 0.0,
             used_host_slabs: 0,
@@ -74,6 +79,22 @@ impl PrefixCacheIndex {
         };
         s.tool_hold_until_ms = until_ms;
         true
+    }
+
+    pub fn now_epoch_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+    }
+
+    pub fn hold_for_tool_call(&mut self, snap: SnapshotRef, now_ms: u64) -> bool {
+        let hold_ms = active_tuning().runtime.tool_call_hold_ms;
+        self.set_tool_hold(snap, Some(now_ms.saturating_add(hold_ms)))
+    }
+
+    pub fn hold_for_next_turn(&mut self, snap: SnapshotRef, now_ms: u64) -> bool {
+        let quiet_ms = active_tuning().runtime.next_turn_quiet_ms;
+        self.set_tool_hold(snap, Some(now_ms.saturating_add(quiet_ms)))
     }
 
     pub fn insert_blocks(&mut self, tokens: &[i32], extras: &[u64]) -> RuntimeResult<Vec<NodeRef>> {
@@ -136,10 +157,14 @@ impl PrefixCacheIndex {
         kind: SnapshotKind,
         slab_cost_count: u32,
     ) -> RuntimeResult<SnapshotRef> {
-        if tokens.len() < 2 {
-            return Err(RuntimeError::InvalidOptions(
-                "snapshot frontier must cover at least 2 tokens".into(),
-            ));
+        let min_toks = infernix_core::tuning::active_tuning()
+            .runtime
+            .prefix_min_tokens
+            .max(2);
+        if tokens.len() < min_toks {
+            return Err(RuntimeError::InvalidOptions(format!(
+                "snapshot frontier must cover at least {min_toks} tokens"
+            )));
         }
         let path = self.insert_blocks(tokens, extras)?;
         let anchor_idx = path.last().map_or(K_NO_ID, |n| n.index);
@@ -147,35 +172,38 @@ impl PrefixCacheIndex {
         let tail = tokens[tail_start..].to_vec();
         let frontier = tokens.len() as u32;
 
-        let candidates = if anchor_idx == K_NO_ID {
-            self.snapshots
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| (s.occupied && s.anchor_node == K_NO_ID).then_some(i as u32))
-                .collect::<Vec<_>>()
+        let mut hit_idx: Option<u32> = None;
+        let cand_slice = if anchor_idx == K_NO_ID {
+            self.root_snapshots.as_slice()
         } else {
-            self.nodes[anchor_idx as usize].snapshots.clone()
+            self.nodes[anchor_idx as usize].snapshots.as_slice()
         };
-        for s_idx in candidates {
-            let s = &mut self.snapshots[s_idx as usize];
-            if s.frontier == frontier && s.tail == tail {
-                s.hits = s.hits.saturating_add(1);
-                s.host_resident = true;
-                let g = s.generation;
-                self.update_priority(s_idx as usize);
-                return Ok(SnapshotRef {
-                    index: s_idx,
-                    generation: g,
-                });
-            }
-        }
-
-        while self.used_host_slabs + slab_cost_count > self.config.host_slabs {
-            if !self.evict_one_host_snapshot(0) {
+        for &s_idx in cand_slice {
+            let s = &self.snapshots[s_idx as usize];
+            if s.occupied && s.frontier == frontier && s.tail == tail {
+                hit_idx = Some(s_idx);
                 break;
             }
         }
-        if self.free_snapshots.is_empty() && !self.evict_one_host_snapshot(0) {
+        if let Some(s_idx) = hit_idx {
+            let s = &mut self.snapshots[s_idx as usize];
+            s.hits = s.hits.saturating_add(1);
+            s.host_resident = true;
+            let g = s.generation;
+            self.update_priority(s_idx as usize);
+            return Ok(SnapshotRef {
+                index: s_idx,
+                generation: g,
+            });
+        }
+
+        let now_ms = Self::now_epoch_ms();
+        while self.used_host_slabs + slab_cost_count > self.config.host_slabs {
+            if !self.evict_one_host_snapshot(now_ms) {
+                break;
+            }
+        }
+        if self.free_snapshots.is_empty() && !self.evict_one_host_snapshot(now_ms) {
             return Err(RuntimeError::CapacityRefused(
                 "prefix cache snapshot table full".into(),
             ));
@@ -204,6 +232,8 @@ impl PrefixCacheIndex {
         self.used_host_slabs = self.used_host_slabs.saturating_add(slab_cost_count.max(1));
         if anchor_idx != K_NO_ID {
             self.nodes[anchor_idx as usize].snapshots.push(s_idx);
+        } else {
+            self.root_snapshots.push(s_idx);
         }
         self.update_priority(s_idx as usize);
         Ok(SnapshotRef {
@@ -214,7 +244,11 @@ impl PrefixCacheIndex {
 
     pub fn match_prefix(&self, tokens: &[i32], extras: &[u64]) -> RuntimeResult<MatchResult> {
         let mut res = MatchResult::default();
-        if tokens.len() < 2 {
+        let min_toks = infernix_core::tuning::active_tuning()
+            .runtime
+            .prefix_min_tokens
+            .max(2);
+        if tokens.len() < min_toks {
             return Ok(res);
         }
         let max_blocks = (tokens.len() - 1) / K_BLOCK_TOKENS;
@@ -222,15 +256,15 @@ impl PrefixCacheIndex {
         let mut parent_hash = K_ROOT_LOOKUP_HASH;
         let (mut host_only, mut ssd_only) = (0u32, 0u32);
 
-        for (si, s) in self.snapshots.iter().enumerate() {
+        for &si in &self.root_snapshots {
+            let s = &self.snapshots[si as usize];
             if s.occupied
-                && s.anchor_node == K_NO_ID
                 && s.frontier <= (tokens.len() as u32 - 1)
                 && tokens[..s.frontier as usize] == s.tail[..]
             {
                 res.candidates.push(MatchCandidate {
                     snapshot: SnapshotRef {
-                        index: si as u32,
+                        index: si,
                         generation: s.generation,
                     },
                     frontier: s.frontier,
@@ -418,6 +452,8 @@ impl PrefixCacheIndex {
             self.nodes[anchor as usize]
                 .snapshots
                 .retain(|&x| x != s_idx);
+        } else {
+            self.root_snapshots.retain(|&x| x != s_idx);
         }
     }
 

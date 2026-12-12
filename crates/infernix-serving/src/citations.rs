@@ -70,7 +70,7 @@ fn no_end(text: &str, mark: usize, full_stop: bool, next_ch: char) -> bool {
     let ab = [
         "fig", "eq", "no", "sec", "ch", "vol", "p", "pp", "ref", "tab",
     ];
-    (next_ch.is_ascii_digit() && ab.contains(&w.to_ascii_lowercase().as_str()))
+    (next_ch.is_ascii_digit() && ab.iter().any(|&a| w.eq_ignore_ascii_case(a)))
         || (!w.is_empty() && w.chars().all(|c| c.is_ascii_digit() || c == '.') && !w.ends_with('.'))
 }
 
@@ -112,7 +112,10 @@ pub fn split_sentences(text: &str) -> Vec<SentenceSpan> {
             let (nb, np) = adv(cb, cp, char::is_whitespace);
             if content
                 && (text[cb..nb].bytes().filter(|&b| b == b'\n').count() >= 2
-                    || cp - pb >= MAX_SENTENCE_CODE_POINTS)
+                    || cp - pb
+                        >= infernix_core::tuning::active_tuning()
+                            .serving
+                            .citation_max_sentence_codepoints as u64)
             {
                 flush = Some((nb, np));
             } else {
@@ -428,7 +431,11 @@ fn match_excerpts(blocks: Vec<CitedTextBlock>, reg: &CitationRegistry) -> Vec<Ci
             for (si, src) in reg.sources.iter().enumerate() {
                 for (ci, ch) in src.chunks.iter().enumerate() {
                     let nd = ch.text.trim();
-                    let cand = if nd.len() >= 12 {
+                    let cand = if nd.len()
+                        >= infernix_core::tuning::active_tuning()
+                            .serving
+                            .citation_min_direct_match_bytes
+                    {
                         text[cur..].find(nd).map(|r| (cur + r, nd))
                     } else {
                         None

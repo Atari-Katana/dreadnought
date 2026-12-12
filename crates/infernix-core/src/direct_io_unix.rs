@@ -3,6 +3,7 @@
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -76,9 +77,31 @@ impl ReadOnlyFile {
         self.direct_file.is_some()
     }
 
+    /// Hints sequential OS page-cache readahead on buffered reads (`POSIX_FADV_SEQUENTIAL` on Linux).
+    pub fn advise_sequential(&self) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: Valid open buffered fd and advisory length/offset covering the whole file.
+        unsafe {
+            let _ = libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
+    }
+
     /// Positional read at `offset` filling up to `dst.len()` bytes (loops on `EINTR`/short reads until EOF).
     pub fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> CoreResult<usize> {
         pread_all(self.file.as_raw_fd(), offset, dst, dst.len())
+    }
+
+    /// Allocates a `Vec<u8>` of length `len` without zero-filling it and reads up to `len` bytes
+    /// from `offset`, returning `(buf, bytes_read)` truncated to initialized length.
+    pub fn read_vec_at(&self, offset: u64, len: usize) -> CoreResult<(Vec<u8>, usize)> {
+        let mut buf: Vec<u8> = Vec::with_capacity(len);
+        let spare = &mut buf.spare_capacity_mut()[..len];
+        let got = pread_uninit_all(self.file.as_raw_fd(), offset, spare, len)?;
+        // SAFETY: `pread_uninit_all` guarantees `spare[..got]` bytes are initialized.
+        unsafe {
+            buf.set_len(got);
+        }
+        Ok((buf, got))
     }
 
     /// Performs a 4 KiB-aligned unbuffered read into an [`AlignedBuffer`].
@@ -220,13 +243,27 @@ fn open_rw_direct(path: &Path, create_new: bool) -> CoreResult<(File, bool)> {
     Ok((unsafe { File::from_raw_fd(fd) }, direct_enabled))
 }
 
-fn pread_all(fd: RawFd, mut offset: u64, dst: &mut [u8], max_read: usize) -> CoreResult<usize> {
+fn pread_all(fd: RawFd, offset: u64, dst: &mut [u8], max_read: usize) -> CoreResult<usize> {
+    // SAFETY: Every `u8` in `&mut [u8]` has identical layout to `MaybeUninit<u8>`, and `pread_uninit_all`
+    // never writes uninitialized bytes into `dst`.
+    let uninit = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), dst.len())
+    };
+    pread_uninit_all(fd, offset, uninit, max_read)
+}
+
+fn pread_uninit_all(
+    fd: RawFd,
+    mut offset: u64,
+    dst: &mut [MaybeUninit<u8>],
+    max_read: usize,
+) -> CoreResult<usize> {
     let target = dst.len().min(max_read);
     let mut done = 0usize;
     while done < target {
         let rem = &mut dst[done..];
         let off_i64 = i64::try_from(offset).map_err(|_| CoreError::Overflow("pread offset"))?;
-        // SAFETY: `fd` is valid and `rem` provides writable initialized memory of `rem.len()` bytes.
+        // SAFETY: `fd` is valid and `rem` provides writable buffer storage of `rem.len()` bytes.
         let n = unsafe {
             libc::pread(
                 fd,

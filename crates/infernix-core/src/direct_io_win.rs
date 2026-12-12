@@ -16,6 +16,15 @@ const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const MAX_WIN_CHUNK: usize = 1usize << 30;
 
+fn max_win_chunk() -> usize {
+    let v = crate::tuning::active_tuning().core.direct_io_max_win_chunk;
+    if v >= 4096 && v <= 2_147_479_552 && v.is_multiple_of(4096) {
+        v
+    } else {
+        MAX_WIN_CHUNK
+    }
+}
+
 const ERROR_INVALID_FUNCTION: i32 = 1;
 const ERROR_NOT_SUPPORTED: i32 = 50;
 const ERROR_INVALID_PARAMETER: i32 = 87;
@@ -69,9 +78,20 @@ impl ReadOnlyFile {
         self.direct_file.is_some()
     }
 
+    /// Hints sequential OS readahead (no-op on buffered Windows handles).
+    pub fn advise_sequential(&self) {}
+
     /// Positional read at `offset` filling up to `dst.len()` bytes (loops on short reads until EOF).
     pub fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> CoreResult<usize> {
         seek_read_all(&self.file, offset, dst, dst.len())
+    }
+
+    /// Allocates and reads up to `len` bytes from `offset`, returning `(buf, bytes_read)`.
+    pub fn read_vec_at(&self, offset: u64, len: usize) -> CoreResult<(Vec<u8>, usize)> {
+        let mut buf = vec![0u8; len];
+        let got = self.read_exact_at(offset, &mut buf)?;
+        buf.truncate(got);
+        Ok((buf, got))
     }
 
     /// Performs a 4 KiB-aligned unbuffered read into an [`AlignedBuffer`].
@@ -229,7 +249,7 @@ fn seek_read_all(
     let target = dst.len().min(max_read);
     let mut done = 0usize;
     while done < target {
-        let chunk_len = (dst.len() - done).min(MAX_WIN_CHUNK);
+        let chunk_len = (dst.len() - done).min(max_win_chunk());
         match file.seek_read(&mut dst[done..done + chunk_len], offset) {
             Ok(0) => break,
             Ok(n) => {
@@ -248,7 +268,7 @@ fn seek_read_all(
 fn seek_write_all(file: &File, mut offset: u64, src: &[u8]) -> CoreResult<()> {
     let mut done = 0usize;
     while done < src.len() {
-        let chunk_len = (src.len() - done).min(MAX_WIN_CHUNK);
+        let chunk_len = (src.len() - done).min(max_win_chunk());
         match file.seek_write(&src[done..done + chunk_len], offset) {
             Ok(0) => {
                 return Err(CoreError::Io(io::Error::new(

@@ -8,9 +8,6 @@ use parking_lot::Mutex;
 
 use crate::error::{MediaError, MediaResult};
 
-/// Maximum aspect ratio allowed before refusing a PDF page render grid.
-const MAX_RENDER_ASPECT: f64 = 100.0;
-
 static PDFIUM_LOCK: Mutex<()> = Mutex::new(());
 
 /// Policy controlling how PDF page dimensions snap to vision-model token patch grids.
@@ -64,8 +61,11 @@ pub fn render_size(
     {
         return PdfRenderSize::default();
     }
+    let max_aspect = infernix_core::tuning::active_tuning()
+        .media
+        .pdf_max_render_aspect;
     let ratio = width_points.max(height_points) / width_points.min(height_points);
-    if ratio >= MAX_RENDER_ASPECT {
+    if ratio >= max_aspect {
         return PdfRenderSize::default();
     }
 
@@ -88,7 +88,7 @@ pub fn render_size(
         return PdfRenderSize::default();
     }
     let final_ratio = (w.max(h)) / (w.min(h));
-    if final_ratio >= MAX_RENDER_ASPECT {
+    if final_ratio >= max_aspect {
         return PdfRenderSize::default();
     }
     PdfRenderSize {

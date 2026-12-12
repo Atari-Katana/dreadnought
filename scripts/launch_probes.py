@@ -10,6 +10,7 @@ import subprocess
 import time
 
 from launch_tui import DashModel, LivePanel, StageState
+from launch_tuning import SCRIPTS_TUNING
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BINARIES = (
@@ -29,7 +30,7 @@ def read_workspace_version() -> str:
 
 
 def run_capture(
-    cmd: list[str], cwd: pathlib.Path | None = None, timeout: int = 8
+    cmd: list[str], cwd: pathlib.Path | None = None, timeout: int = SCRIPTS_TUNING.probe_timeout_secs
 ) -> tuple[int, str]:
     try:
         proc = subprocess.run(
@@ -188,13 +189,21 @@ def stage_webui(
     panel.draw(model)
 
     if not (web / "node_modules").is_dir():
-        rc, out = run_capture(["npm", "ci", "--no-audit", "--no-fund"], cwd=web, timeout=180)
+        rc, out = run_capture(
+            ["npm", "ci", "--no-audit", "--no-fund"],
+            cwd=web,
+            timeout=SCRIPTS_TUNING.webui_npm_timeout_secs,
+        )
         if rc != 0:
             raise RuntimeError(f"npm ci failed:\n{out}")
     stg.frac, model.active_frac = 0.55, 0.55
     panel.draw(model)
 
-    rc, out = run_capture(["npm", "run", "build"], cwd=web, timeout=180)
+    rc, out = run_capture(
+        ["npm", "run", "build"],
+        cwd=web,
+        timeout=SCRIPTS_TUNING.webui_npm_timeout_secs,
+    )
     if rc != 0:
         raise RuntimeError(f"npm run build failed:\n{out}")
     dist = web / "dist/index.html"
@@ -223,7 +232,11 @@ def stage_verify(
         model.bins[idx] = (name, "run", mib)
         model.active_detail = f"Checking {name} --help..."
         panel.draw(model)
-        rc, out = run_capture([str(p), "--help"], timeout=10) if p.is_file() else (1, "missing")
+        rc, out = (
+            run_capture([str(p), "--help"], timeout=SCRIPTS_TUNING.verify_help_timeout_secs)
+            if p.is_file()
+            else (1, "missing")
+        )
         if rc != 0:
             model.bins[idx] = (name, "fail", mib)
             stg.status = "failed"

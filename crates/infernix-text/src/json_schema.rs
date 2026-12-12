@@ -301,7 +301,10 @@ impl EmitCtx {
                 .enumerate()
                 .filter_map(|(i, (_, r))| (!*r).then_some(i))
                 .collect();
-            if opt_indices.len() <= 6 {
+            let opt_cutoff = infernix_core::tuning::active_tuning()
+                .text
+                .json_schema_opt_prop_cutoff;
+            if opt_indices.len() <= opt_cutoff {
                 for mask in 0..(1usize << opt_indices.len()) {
                     let mut subset = Vec::new();
                     let mut opt_pos = 0usize;
@@ -355,11 +358,14 @@ impl EmitCtx {
             .and_then(Value::as_u64)
             .map(|v| v as usize);
 
+        let max_items_cutoff = infernix_core::tuning::active_tuning()
+            .text
+            .json_schema_max_items_unroll_cutoff;
         let name = self.alloc_rule("arr");
         let body = if min_items == 0 && max_items.is_none() {
             format!("\"[\" j_ws ( {item_rule} ( \",\" j_ws {item_rule} )* )? \"]\" j_ws")
         } else if let Some(max) = max_items
-            && max <= 8
+            && max <= max_items_cutoff
             && min_items <= max
         {
             let mut alts = Vec::new();

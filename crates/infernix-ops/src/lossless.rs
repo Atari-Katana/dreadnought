@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
+use infernix_core::tuning::with_active_tuning;
 use infernix_core::weight::WeightGeometry;
 
 use crate::error::{OpsError, OpsResult};
@@ -13,7 +14,6 @@ use crate::linear_tc::{extract_quant_params, to_u32, to_usize};
 
 const KERNEL_SRC: &str = include_str!("../kernels/lossless_ops.cu");
 const MOD_NAME: &str = "lossless_ops.cu";
-const BLOCK: u32 = 256;
 
 /// Deterministic fixed-order `double` wide-accumulator linear projection
 /// `out[M, N] = X[M, K] @ W[N, K]^T` with exact single-rounding BF16 or FP32 output.
@@ -46,7 +46,8 @@ pub fn lossless_linear(
     );
     let mut out_f32 = i32::from(out_dtype == LinearOutDType::F32);
 
-    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let block = with_active_tuning(|t| t.ops.lossless_block_threads);
+    let module = cache.get_or_compile_with(ctx, MOD_NAME, KERNEL_SRC, 0, true, Vec::new)?;
     let func = module.function("lossless_linear_kernel")?;
     let (mut px, mut pw, mut po) = (x_bf16, weight_ptr, y_out);
     let mut params: [*mut c_void; 17] = [
@@ -71,8 +72,8 @@ pub fn lossless_linear(
     // SAFETY: Caller supplies valid `[m_rows, K]` BF16 input, weight payload, and `[m_rows, N]` output.
     unsafe {
         func.launch(
-            [grid_1d(total, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total, block), 1, 1],
+            [block, 1, 1],
             0,
             stream,
             &mut params,
@@ -128,7 +129,8 @@ pub fn lossless_attention(
         .and_then(|v| v.checked_mul(32))
         .ok_or_else(|| OpsError::InvalidShape("lossless_attention thread overflow".into()))?;
 
-    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let block = with_active_tuning(|t| t.ops.lossless_block_threads);
+    let module = cache.get_or_compile_with(ctx, MOD_NAME, KERNEL_SRC, 0, true, Vec::new)?;
     let func = module.function("lossless_attention_kernel")?;
     let (mut pq, mut pk, mut pv, mut ppt, mut po) =
         (q_bf16, k_bf16, v_bf16, page_table_i32.unwrap_or(0), out);
@@ -150,8 +152,8 @@ pub fn lossless_attention(
     // SAFETY: Caller supplies valid Q/K/V BF16 buffers and `[q_tokens, n_heads, head_dim]` output.
     unsafe {
         func.launch(
-            [grid_1d(threads, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(threads, block), 1, 1],
+            [block, 1, 1],
             0,
             stream,
             &mut params,
@@ -195,7 +197,8 @@ pub fn lossless_gated_delta_rule(
     let mut norm_i32 = i32::from(normalize_qk);
     let mut out_f32 = i32::from(out_dtype == LinearOutDType::F32);
 
-    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let (gdn_min, gdn_max) = with_active_tuning(|t| (t.ops.gdn_block_min, t.ops.gdn_block_max));
+    let module = cache.get_or_compile_with(ctx, MOD_NAME, KERNEL_SRC, 0, true, Vec::new)?;
     let func = module.function("lossless_gated_delta_rule_kernel")?;
     let (mut pq, mut pk, mut pv, mut pg, mut pb, mut pst, mut po) = (
         q_bf16,
@@ -221,7 +224,7 @@ pub fn lossless_gated_delta_rule(
         (&mut norm_i32 as *mut i32).cast(),
         (&mut out_f32 as *mut i32).cast(),
     ];
-    let block_x = to_u32(d_v.clamp(32, 256), "block_x")?;
+    let block_x = to_u32(d_v.clamp(gdn_min as usize, gdn_max as usize), "block_x")?;
     // SAFETY: Caller supplies valid `[tokens, heads, d_k/d_v]` BF16 inputs, `[tokens, heads]` FP32/BF16 gates, and `[heads, d_k, d_v]` FP64 state.
     unsafe { func.launch([h_u32, 1, 1], [block_x, 1, 1], 0, stream, &mut params) }?;
     Ok(())

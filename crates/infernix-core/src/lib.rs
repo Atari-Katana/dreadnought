@@ -13,6 +13,7 @@ pub mod host_system;
 pub mod kv_format;
 pub mod paged_kv;
 pub mod tensor;
+pub mod tuning;
 pub mod weight;
 pub mod weight_geometry;
 

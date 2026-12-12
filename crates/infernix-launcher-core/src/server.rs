@@ -19,6 +19,7 @@ use crate::management_api as mgmt;
 use crate::management_extra as mgmt_extra;
 use crate::public_api;
 use crate::state::LauncherApp;
+use crate::tuning_api;
 use crate::types::ApiKeyScope;
 
 async fn admin_guard(State(app): State<Arc<LauncherApp>>, req: Request, next: Next) -> Response {
@@ -138,6 +139,12 @@ pub fn build_launcher_router(app: Arc<LauncherApp>) -> Router {
         .route("/ablation/stop", post(mgmt_extra::post_ablation_stop))
         .route("/infernix/release", get(mgmt_extra::get_release))
         .route("/infernix/check", post(mgmt_extra::post_release_check))
+        .route(
+            "/tuning",
+            get(tuning_api::get_tuning).put(tuning_api::put_tuning),
+        )
+        .route("/tuning/run", post(tuning_api::post_tuning_run))
+        .route("/tuning/reset", post(tuning_api::post_tuning_reset))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&app),
             admin_guard,
@@ -193,8 +200,12 @@ impl BoundLauncherServer {
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let bg_app = Arc::clone(&self.app);
+        let tick_ms = infernix_core::tuning::active_tuning()
+            .launcher
+            .watchdog_tick_ms
+            .max(100);
         let bg_handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
             loop {
                 interval.tick().await;
                 bg_app.telemetry.lock().unwrap().sample_now();

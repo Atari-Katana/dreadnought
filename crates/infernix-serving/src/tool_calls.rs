@@ -1,6 +1,6 @@
 //! Model tool-call parsing, `ToolLoopGuard`, and deferred tool search filtering.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -9,7 +9,6 @@ pub use crate::prompt_bridge::{
     DeferredToolPartition, SearchToolSpec, build_tool_search_result_block, canonical_arguments,
     canonical_json_value, extract_tool_names, partition_deferred_tools,
 };
-use crate::tool_search::CompiledToolRegex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedToolCall {
@@ -41,10 +40,11 @@ pub struct ToolLoopGuard {
 
 impl Default for ToolLoopGuard {
     fn default() -> Self {
+        let sv = &infernix_core::tuning::active_tuning().serving;
         Self {
-            max_identical_repeats: 3,
-            max_tool_turns: 16,
-            max_cycle_period: 4,
+            max_identical_repeats: sv.tool_loop_max_identical_repeats,
+            max_tool_turns: sv.tool_loop_max_turns,
+            max_cycle_period: sv.tool_loop_max_cycle_period,
         }
     }
 }
@@ -349,139 +349,4 @@ impl ToolLoopGuard {
     }
 }
 
-pub fn bm25_tokens(text: &str) -> Vec<String> {
-    let (mut out, mut tok, mut prev) = (Vec::new(), String::new(), '\0');
-    let flush = |tok: &mut String, out: &mut Vec<String>| {
-        if tok.is_empty() {
-            return;
-        }
-        let b = tok.as_bytes();
-        if b.len() > 3 && b[b.len() - 1] == b's' && b[b.len() - 2] != b's' {
-            tok.pop();
-        }
-        out.push(std::mem::take(tok));
-    };
-    for c in text.chars() {
-        if !c.is_alphanumeric() {
-            flush(&mut tok, &mut out);
-            prev = '\0';
-            continue;
-        }
-        if !tok.is_empty() && prev.is_lowercase() && c.is_uppercase() {
-            flush(&mut tok, &mut out);
-        }
-        for lc in c.to_lowercase() {
-            tok.push(lc);
-        }
-        prev = c;
-    }
-    flush(&mut tok, &mut out);
-    out
-}
-
-fn rest_text(f: &Value) -> String {
-    let mut r = String::from(sf(f, "description"));
-    for (k, v) in f
-        .get("parameters")
-        .or_else(|| f.get("input_schema"))
-        .and_then(|s| s["properties"].as_object())
-        .into_iter()
-        .flatten()
-    {
-        r.push_str(&format!(" {k} {}", sf(v, "description")));
-    }
-    r
-}
-
-pub fn try_search_deferred_tools(
-    deferred: &[Value],
-    query: &str,
-    is_regex: bool,
-    limit: usize,
-) -> Result<Vec<Value>, String> {
-    let limit = limit.clamp(1, 10_000);
-    if deferred.is_empty() || query.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut scored: Vec<(usize, f64)> = Vec::new();
-    if is_regex {
-        let rx = CompiledToolRegex::compile(query)?;
-        for (i, t) in deferred.iter().enumerate() {
-            let f = t.get("function").unwrap_or(t);
-            let sc = if rx.is_match(sf(f, "name"))? {
-                2.0
-            } else if rx.is_match(&rest_text(f))? {
-                1.0
-            } else {
-                0.0
-            };
-            if sc > 0.0 {
-                scored.push((i, sc));
-            }
-        }
-    } else {
-        let mut qseen = HashSet::new();
-        let qt: Vec<_> = bm25_tokens(query)
-            .into_iter()
-            .filter(|t| qseen.insert(t.clone()))
-            .collect();
-        if qt.is_empty() {
-            return Ok(Vec::new());
-        }
-        let docs: Vec<_> = deferred
-            .iter()
-            .map(|t| {
-                let f = t.get("function").unwrap_or(t);
-                (bm25_tokens(sf(f, "name")), bm25_tokens(&rest_text(f)))
-            })
-            .collect();
-        let (n, mut df) = (docs.len() as f64, HashMap::<&str, usize>::new());
-        let avgdl =
-            (docs.iter().map(|(a, b)| a.len() + b.len()).sum::<usize>() as f64 / n).max(1.0);
-        for (nt, rt) in &docs {
-            for u in nt
-                .iter()
-                .chain(rt.iter())
-                .map(String::as_str)
-                .collect::<HashSet<_>>()
-            {
-                *df.entry(u).or_insert(0) += 1;
-            }
-        }
-        for (i, (nt, rt)) in docs.iter().enumerate() {
-            let dl = (nt.len() + rt.len()) as f64;
-            let sc: f64 = qt
-                .iter()
-                .map(|q| {
-                    let d = *df.get(q.as_str()).unwrap_or(&0) as f64;
-                    let idf = ((n - d + 0.5) / (d + 0.5) + 1.0).ln().max(0.0);
-                    let tf = 2.0 * nt.iter().filter(|x| *x == q).count() as f64
-                        + rt.iter().filter(|x| *x == q).count() as f64;
-                    if tf == 0.0 {
-                        0.0
-                    } else {
-                        idf * (tf * 2.5) / (tf + 1.5 * (0.25 + 0.75 * dl / avgdl))
-                    }
-                })
-                .sum();
-            if sc > 0.0 {
-                scored.push((i, sc));
-            }
-        }
-    }
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(scored
-        .into_iter()
-        .take(limit)
-        .map(|(i, _)| deferred[i].clone())
-        .collect())
-}
-
-pub fn search_deferred_tools(
-    deferred: &[Value],
-    query: &str,
-    is_regex: bool,
-    limit: usize,
-) -> Vec<Value> {
-    try_search_deferred_tools(deferred, query, is_regex, limit).unwrap_or_default()
-}
+pub use crate::tool_search_bm25::{bm25_tokens, search_deferred_tools, try_search_deferred_tools};

@@ -210,7 +210,7 @@ extern "C" __global__ void lossless_attention_kernel(
     int out_f32
 ) {
     // One warp per (qt, qh); fixed deterministic sequential reduction over d and j.
-    __shared__ double smem_partial[8][32];
+    __shared__ double smem_partial[32][32];
 
     u32 warp_local = threadIdx.x >> 5;
     u64 warp_id = ((u64)blockIdx.x * (u64)blockDim.x + (u64)threadIdx.x) >> 5;

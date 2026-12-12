@@ -1,6 +1,8 @@
 //! Paged KV cache allocator for P=64 physical page groups with reservation,
 //! atomic first-fit allocation, reference counting, and elastic VMM backing.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::ops::Range;
 
 use crate::error::{CoreError, CoreResult};
@@ -43,7 +45,7 @@ pub struct PagedKvPool {
     capacity_pages: u32,
     backed_pages: u32,
     slots: Vec<PageSlot>,
-    free_pages: Vec<u32>,
+    free_pages: BinaryHeap<Reverse<u32>>,
     allocated_pages: u32,
     reserved_pages: u32,
 }
@@ -69,7 +71,7 @@ impl PagedKvPool {
             };
             cap
         ];
-        let free_pages: Vec<u32> = (0..capacity_pages).rev().collect();
+        let free_pages: BinaryHeap<Reverse<u32>> = (0..capacity_pages).map(Reverse).collect();
         Ok(Self {
             layout,
             geometry,
@@ -146,12 +148,10 @@ impl PagedKvPool {
                     "cannot shrink backed pages to {pages}: upper pages still active or reserved"
                 )));
             }
-            self.free_pages.retain(|&idx| idx < pages);
+            self.free_pages = self.free_pages.drain().filter(|r| r.0 < pages).collect();
         } else if pages > self.backed_pages {
-            for idx in self.backed_pages..pages {
-                self.free_pages.push(idx);
-            }
-            self.free_pages.sort_unstable_by(|a, b| b.cmp(a));
+            self.free_pages
+                .extend((self.backed_pages..pages).map(Reverse));
         }
         self.backed_pages = pages;
         Ok(())
@@ -199,10 +199,8 @@ impl PagedKvPool {
             ));
         }
 
-        // Maintain ascending physical index preference by scanning from the top of the reverse-sorted stack.
-        self.free_pages.sort_unstable_by(|a, b| b.cmp(a));
         for _ in 0..needed {
-            let idx = self.free_pages.pop().expect("checked length");
+            let idx = self.free_pages.pop().expect("checked length").0;
             let slot = &mut self.slots[idx as usize];
             debug_assert_eq!(slot.ref_count, 0);
             slot.ref_count = 1;
@@ -241,7 +239,7 @@ impl PagedKvPool {
             slot.generation = slot.generation.wrapping_add(1).max(1);
             self.allocated_pages -= 1;
             if idx < self.backed_pages {
-                self.free_pages.push(idx);
+                self.free_pages.push(Reverse(idx));
             }
             if let Some(ref mut res) = demote_to_reservation {
                 self.reserved_pages += 1;

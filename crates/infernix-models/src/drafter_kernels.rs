@@ -348,11 +348,14 @@ pub fn build_dspine_tg_table(
         rank as i32,
         h as i32,
     );
+    let db = infernix_core::tuning::active_tuning()
+        .models
+        .drafter_block_threads;
     launch_kernel(
         ex,
         "dspine_scale_mul_bf16",
-        (rank * h).div_ceil(256) as u32,
-        256,
+        (rank * h).div_ceil(db as usize) as u32,
+        db,
         &mut [
             (&mut p0 as *mut CUdeviceptr).cast(),
             (&mut p1 as *mut CUdeviceptr).cast(),
@@ -470,11 +473,14 @@ pub fn stream_mean(
     s: usize,
     h: usize,
 ) -> ModelResult<()> {
+    let db = infernix_core::tuning::active_tuning()
+        .models
+        .drafter_block_threads;
     krun!(
         ex,
         "stream_mean_bf16",
-        (t * h).div_ceil(256) as u32,
-        256;
+        (t * h).div_ceil(db as usize) as u32,
+        db;
         ps = streams.as_device_ptr(),
         po = out.as_device_ptr(),
         ti = t as i32,

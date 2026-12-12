@@ -36,6 +36,10 @@ pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
 pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
 pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = 3;
 pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = 0;
+pub const CU_MEM_ALLOC_GRANULARITY_RECOMMENDED: c_int = 1;
+
+pub const CU_JIT_MAX_REGISTERS: c_int = 0;
+pub const CU_JIT_OPTIMIZATION_LEVEL: c_int = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

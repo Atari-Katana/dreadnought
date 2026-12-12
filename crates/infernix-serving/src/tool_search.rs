@@ -4,56 +4,12 @@ pub use crate::prompt_bridge::{
     DeferredToolPartition, SearchToolSpec, build_tool_search_result_block, partition_deferred_tools,
 };
 pub use crate::tool_calls::{bm25_tokens, search_deferred_tools, try_search_deferred_tools};
+use crate::tool_search_bm25::{CharClass, is_word};
 
 const F_FOLD: u8 = 1;
 const F_DOT: u8 = 2;
 const F_MULTI: u8 = 4;
 const F_ASC: u8 = 8;
-
-fn is_word(c: char, asc: bool) -> bool {
-    if asc || c.is_ascii() {
-        c.is_ascii_alphanumeric() || c == '_'
-    } else {
-        c.is_alphanumeric() || c == '_'
-    }
-}
-
-#[derive(Clone, Default)]
-struct CharClass {
-    ranges: Vec<(char, char)>,
-    cats: Vec<char>,
-    neg: bool,
-    fold: bool,
-    asc: bool,
-}
-
-impl CharClass {
-    fn has(&self, c: char) -> bool {
-        let dig = if self.asc || c.is_ascii() {
-            c.is_ascii_digit()
-        } else {
-            c.is_numeric()
-        };
-        self.ranges.iter().any(|&(lo, hi)| c >= lo && c <= hi)
-            || self.cats.iter().any(|&k| match k {
-                'd' => dig,
-                'D' => !dig,
-                'w' => is_word(c, self.asc),
-                'W' => !is_word(c, self.asc),
-                's' => c.is_whitespace(),
-                'S' => !c.is_whitespace(),
-                _ => false,
-            })
-    }
-
-    fn matches(&self, c: char) -> bool {
-        let mut h = self.has(c);
-        if !h && self.fold {
-            h = c.to_lowercase().any(|x| self.has(x)) || c.to_uppercase().any(|x| self.has(x));
-        }
-        h != self.neg
-    }
-}
 
 #[derive(Clone)]
 enum Inst {
@@ -95,7 +51,10 @@ impl Rx {
     }
 
     fn emit(&mut self, i: Inst) -> Result<usize, String> {
-        if self.insts.len() >= 4096 {
+        let max_ops = infernix_core::tuning::active_tuning()
+            .serving
+            .tool_regex_max_nfa_ops;
+        if self.insts.len() >= max_ops {
             return Err("regex instruction budget exceeded".into());
         }
         self.insts.push(i);
@@ -396,15 +355,26 @@ impl CompiledToolRegex {
     }
 
     pub fn is_match(&self, text: &str) -> Result<bool, String> {
-        let chars: Vec<char> = text.chars().collect();
-        let (mut cur, mut next, mut steps, mut seen) = (
+        let max_steps = infernix_core::tuning::active_tuning()
+            .serving
+            .tool_regex_max_steps;
+        let (mut cur, mut next, mut steps, mut seen, mut stk) = (
             Vec::new(),
             Vec::new(),
             0usize,
             vec![false; self.insts.len()],
+            Vec::with_capacity(16),
         );
-        let add = |pc: usize, pos: usize, dst: &mut Vec<usize>, seen: &mut Vec<bool>| -> bool {
-            let mut stk = vec![pc];
+        let add = |pc: usize,
+                   pos: usize,
+                   len: usize,
+                   at: &dyn Fn(usize) -> char,
+                   dst: &mut Vec<usize>,
+                   seen: &mut Vec<bool>,
+                   stk: &mut Vec<usize>|
+         -> bool {
+            stk.clear();
+            stk.push(pc);
             while let Some(i) = stk.pop() {
                 if seen[i] {
                     continue;
@@ -420,15 +390,13 @@ impl CompiledToolRegex {
                     Inst::Assert(a, asc) => {
                         let ok = match a {
                             b'^' | b'A' => pos == 0,
-                            b'L' => pos == 0 || chars[pos - 1] == '\n',
-                            b'Z' => pos == chars.len(),
-                            b'$' => {
-                                pos == chars.len() || (pos + 1 == chars.len() && chars[pos] == '\n')
-                            }
-                            b'E' => pos == chars.len() || chars[pos] == '\n',
+                            b'L' => pos == 0 || at(pos - 1) == '\n',
+                            b'Z' => pos == len,
+                            b'$' => pos == len || (pos + 1 == len && at(pos) == '\n'),
+                            b'E' => pos == len || at(pos) == '\n',
                             b'b' | b'B' => {
-                                ((pos > 0 && is_word(chars[pos - 1], *asc))
-                                    != (pos < chars.len() && is_word(chars[pos], *asc)))
+                                ((pos > 0 && is_word(at(pos - 1), *asc))
+                                    != (pos < len && is_word(at(pos), *asc)))
                                     == (*a == b'b')
                             }
                             _ => false,
@@ -442,26 +410,51 @@ impl CompiledToolRegex {
             }
             false
         };
-        if add(0, 0, &mut cur, &mut seen) {
+        let bytes = text.as_bytes();
+        let chars_owned = if text.is_ascii() {
+            Vec::new()
+        } else {
+            text.chars().collect()
+        };
+        let len = if chars_owned.is_empty() {
+            bytes.len()
+        } else {
+            chars_owned.len()
+        };
+        let at_fn = |p: usize| {
+            if chars_owned.is_empty() {
+                bytes[p] as char
+            } else {
+                chars_owned[p]
+            }
+        };
+        if add(0, 0, len, &at_fn, &mut cur, &mut seen, &mut stk) {
             return Ok(true);
         }
-        for (pos, &ch) in chars.iter().enumerate() {
+        for pos in 0..len {
+            let ch = at_fn(pos);
             next.clear();
             seen.fill(false);
             steps += cur.len();
-            if steps > 200_000 {
+            if steps > max_steps {
                 return Err("regex step budget exceeded".into());
             }
             for &pc in &cur {
                 let hit = match &self.insts[pc] {
                     Inst::Lit(lit, fold) => {
-                        *lit == ch || (*fold && ch.to_lowercase().eq(lit.to_lowercase()))
+                        *lit == ch
+                            || (*fold
+                                && if ch.is_ascii() && lit.is_ascii() {
+                                    ch.eq_ignore_ascii_case(lit)
+                                } else {
+                                    ch.to_lowercase().eq(lit.to_lowercase())
+                                })
                     }
                     Inst::Any(dot) => *dot || ch != '\n',
                     Inst::Class(k) => self.classes[*k].matches(ch),
                     _ => false,
                 };
-                if hit && add(pc + 1, pos + 1, &mut next, &mut seen) {
+                if hit && add(pc + 1, pos + 1, len, &at_fn, &mut next, &mut seen, &mut stk) {
                     return Ok(true);
                 }
             }

@@ -13,6 +13,16 @@ pub const PAST_BUDGET_MARGIN_BYTES: u64 = 128 << 20;
 /// Tolerance when measuring whether a GPU allocation spilled to shared host RAM (32 MiB).
 pub const SPILL_TOLERANCE_BYTES: u64 = 32 << 20;
 
+/// Active tuned VRAM safety margin in bytes.
+pub fn past_budget_margin_bytes() -> u64 {
+    crate::tuning::active_tuning().core.past_budget_margin_bytes
+}
+
+/// Active tuned host-spill detection tolerance in bytes.
+pub fn spill_tolerance_bytes() -> u64 {
+    crate::tuning::active_tuning().core.spill_tolerance_bytes
+}
+
 /// Host memory readings from `/proc/meminfo`, `/proc/self/status`, and cgroup limits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostMemorySnapshot {

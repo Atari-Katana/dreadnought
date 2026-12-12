@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use infernix_core::direct_io::{AlignedBuffer, ReadOnlyFile};
 use infernix_core::weight::WeightGeometry;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use crate::error::{ArtifactError, ArtifactResult};
 use crate::formats::describe_tensor;
@@ -31,7 +31,8 @@ pub struct ArtifactReader {
     entry_payload_start: u64,
     entry_dir: PathBuf,
     file_paths: Vec<PathBuf>,
-    files: Mutex<Vec<Option<ReadOnlyFile>>>,
+    files: Vec<OnceLock<ReadOnlyFile>>,
+    open_mu: Mutex<()>,
 }
 
 impl ArtifactReader {
@@ -61,7 +62,10 @@ impl ArtifactReader {
         }
 
         let json_bytes = header.field;
-        if json_bytes == 0 || json_bytes > (256u64 << 20) {
+        let max_dir = infernix_core::tuning::active_tuning()
+            .artifact
+            .reader_max_dir_bytes;
+        if json_bytes == 0 || json_bytes > max_dir {
             return Err(ArtifactError::InvalidArtifact(format!(
                 "{}: implausible directory byte length ({json_bytes})",
                 path.display()
@@ -126,9 +130,10 @@ impl ArtifactReader {
             file_paths.push(entry_dir.join(rel));
         }
 
-        let mut slots = Vec::with_capacity(directory.files.len());
-        slots.push(Some(entry_file));
-        slots.resize_with(directory.files.len(), || None);
+        let files: Vec<OnceLock<ReadOnlyFile>> = (0..directory.files.len())
+            .map(|_| OnceLock::new())
+            .collect();
+        let _ = files[0].set(entry_file);
 
         Ok(Self {
             directory,
@@ -136,7 +141,8 @@ impl ArtifactReader {
             entry_payload_start,
             entry_dir,
             file_paths,
-            files: Mutex::new(slots),
+            files,
+            open_mu: Mutex::new(()),
         })
     }
 
@@ -221,15 +227,19 @@ impl ArtifactReader {
         Ok(result)
     }
 
-    fn ensure_file_open(&self, file_index: usize) -> ArtifactResult<()> {
-        let mut guard = self.files.lock().map_err(|_| {
+    fn file_slot(&self, file_index: usize) -> ArtifactResult<&ReadOnlyFile> {
+        let slot = self
+            .files
+            .get(file_index)
+            .ok_or_else(|| ArtifactError::NotFound(format!("file index {file_index}")))?;
+        if let Some(f) = slot.get() {
+            return Ok(f);
+        }
+        let _guard = self.open_mu.lock().map_err(|_| {
             ArtifactError::InvalidArtifact("reader file table mutex poisoned".into())
         })?;
-        if file_index >= guard.len() {
-            return Err(ArtifactError::NotFound(format!("file index {file_index}")));
-        }
-        if guard[file_index].is_some() {
-            return Ok(());
+        if let Some(f) = slot.get() {
+            return Ok(f);
         }
         let path = &self.file_paths[file_index];
         let file = ReadOnlyFile::open(path)?;
@@ -269,7 +279,15 @@ impl ArtifactReader {
                 file.size_bytes()
             )));
         }
-        guard[file_index] = Some(file);
+        let _ = slot.set(file);
+        Ok(slot.get().expect("just populated OnceLock file slot"))
+    }
+
+    /// Opens all shard files upfront and hints OS sequential readahead (`POSIX_FADV_SEQUENTIAL`).
+    pub fn prepare_sequential_read(&self) -> ArtifactResult<()> {
+        for idx in 0..self.files.len() {
+            self.file_slot(idx)?.advise_sequential();
+        }
         Ok(())
     }
 
@@ -277,15 +295,9 @@ impl ArtifactReader {
     pub fn read_into(&self, offset: u64, dst: &mut [u8]) -> ArtifactResult<()> {
         let segs = self.segments(offset, dst.len() as u64)?;
         for seg in segs {
-            self.ensure_file_open(seg.file_index)?;
+            let file = self.file_slot(seg.file_index)?;
             let start = seg.destination_offset as usize;
             let end = start + seg.bytes as usize;
-            let guard = self.files.lock().map_err(|_| {
-                ArtifactError::InvalidArtifact("reader file table mutex poisoned".into())
-            })?;
-            let file = guard[seg.file_index]
-                .as_ref()
-                .expect("just opened file slot");
             let n = file.read_exact_at(seg.file_offset, &mut dst[start..end])?;
             if n != (seg.bytes as usize) {
                 return Err(ArtifactError::InvalidArtifact(format!(
@@ -302,8 +314,32 @@ impl ArtifactReader {
         let len = usize::try_from(bytes).map_err(|_| {
             ArtifactError::InvalidArtifact("read_range size exceeds address space".into())
         })?;
+        let segs = self.segments(offset, bytes)?;
+        if segs.len() == 1 {
+            let seg = segs[0];
+            let file = self.file_slot(seg.file_index)?;
+            let (out, n) = file.read_vec_at(seg.file_offset, len)?;
+            if n != len {
+                return Err(ArtifactError::InvalidArtifact(format!(
+                    "short read on file {} at offset {}: expected {len}, got {n}",
+                    seg.file_index, seg.file_offset
+                )));
+            }
+            return Ok(out);
+        }
         let mut out = vec![0u8; len];
-        self.read_into(offset, &mut out)?;
+        for seg in segs {
+            let file = self.file_slot(seg.file_index)?;
+            let start = seg.destination_offset as usize;
+            let end = start + seg.bytes as usize;
+            let n = file.read_exact_at(seg.file_offset, &mut out[start..end])?;
+            if n != (seg.bytes as usize) {
+                return Err(ArtifactError::InvalidArtifact(format!(
+                    "short read on file {} at offset {}: expected {}, got {n}",
+                    seg.file_index, seg.file_offset, seg.bytes
+                )));
+            }
+        }
         Ok(out)
     }
 
@@ -334,13 +370,7 @@ impl ArtifactReader {
         file_offset: u64,
         dst: &mut AlignedBuffer,
     ) -> ArtifactResult<usize> {
-        self.ensure_file_open(file_index)?;
-        let guard = self.files.lock().map_err(|_| {
-            ArtifactError::InvalidArtifact("reader file table mutex poisoned".into())
-        })?;
-        let file = guard[file_index]
-            .as_ref()
-            .ok_or_else(|| ArtifactError::NotFound(format!("file slot {file_index}")))?;
+        let file = self.file_slot(file_index)?;
         Ok(file.read_direct(file_offset, dst)?)
     }
 

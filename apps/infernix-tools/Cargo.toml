@@ -12,6 +12,7 @@ infernix-text = { workspace = true }
 infernix-models = { workspace = true }
 infernix-runtime = { workspace = true }
 infernix-product = { workspace = true }
+infernix-autotune = { workspace = true }
 
 half = { workspace = true }
 hex = { workspace = true }

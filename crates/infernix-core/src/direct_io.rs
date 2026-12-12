@@ -10,6 +10,16 @@ use crate::error::{CoreError, CoreResult};
 /// Required block/buffer/offset alignment for unbuffered direct I/O (4 KiB).
 pub const DIRECT_IO_ALIGNMENT: usize = 4096;
 
+/// Returns the active tuned direct I/O alignment (at least [`DIRECT_IO_ALIGNMENT`]).
+pub fn direct_io_alignment() -> usize {
+    let align = crate::tuning::active_tuning().core.direct_io_alignment;
+    if align.is_power_of_two() && align >= DIRECT_IO_ALIGNMENT {
+        align
+    } else {
+        DIRECT_IO_ALIGNMENT
+    }
+}
+
 pub(crate) static NEXT_SCRATCH_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
@@ -41,7 +51,8 @@ impl AlignedBuffer {
                 "AlignedBuffer length must be positive".to_string(),
             ));
         }
-        let layout = Layout::from_size_align(len, DIRECT_IO_ALIGNMENT)
+        let align = direct_io_alignment();
+        let layout = Layout::from_size_align(len, align)
             .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
         // SAFETY: `len > 0` and alignment is a power of two.
         let raw = unsafe { alloc_zeroed(layout) };

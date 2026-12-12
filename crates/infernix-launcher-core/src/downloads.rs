@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 
 use crate::auth::sha256_hex;
 use crate::download_worker::{
@@ -22,16 +22,22 @@ pub struct DownloadManager {
     jobs: Arc<Mutex<Vec<DownloadJob>>>,
     controls: Arc<Mutex<HashMap<String, ActiveJobControl>>>,
     io_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    semaphore: Arc<Semaphore>,
     next_gen: AtomicU64,
 }
 
 impl DownloadManager {
     pub fn new(client: reqwest::Client) -> Self {
+        let permits = infernix_core::tuning::active_tuning()
+            .launcher
+            .download_connections
+            .max(1) as usize;
         Self {
             client,
             jobs: Arc::new(Mutex::new(Vec::new())),
             controls: Arc::new(Mutex::new(HashMap::new())),
             io_locks: Arc::new(Mutex::new(HashMap::new())),
+            semaphore: Arc::new(Semaphore::new(permits)),
             next_gen: AtomicU64::new(1),
         }
     }
@@ -242,7 +248,11 @@ impl DownloadManager {
         let client = self.client.clone();
         let jobs = Arc::clone(&self.jobs);
         let controls = Arc::clone(&self.controls);
+        let semaphore = Arc::clone(&self.semaphore);
         tokio::spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
             run_download_job(id, client, jobs, controls, ctrl, hf_token, verify).await;
         });
     }

@@ -3,13 +3,17 @@
 use std::ffi::c_void;
 
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
+use infernix_core::tuning::with_active_tuning;
 
 use crate::error::{OpsError, OpsResult};
 use crate::kernel_cache::{KernelCache, grid_1d};
 
 const KERNEL_SRC: &str = include_str!("../kernels/norm_rope.cu");
 const MOD_NAME: &str = "norm_rope.cu";
-const BLOCK: u32 = 256;
+
+fn block() -> u32 {
+    with_active_tuning(|t| t.ops.norm_rope_block_threads)
+}
 
 /// RMSNorm epilogue variant matching `ops/kernel/rmsnorm.cuh`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +76,59 @@ pub fn rmsnorm_bf16(
         (&mut epi_val as *mut i32).cast(),
     ];
     // SAFETY: Caller ensures `[rows, dim]` BF16 inputs and `[dim]` weight on device.
-    unsafe { func.launch([grid_x, 1, 1], [BLOCK, 1, 1], 0, stream, &mut params) }?;
+    unsafe { func.launch([grid_x, 1, 1], [block(), 1, 1], 0, stream, &mut params) }?;
+    Ok(())
+}
+
+/// Applies RMSNorm reading `[rows, dim]` FP32 input `x` and writing BF16 `out` with optional gating `z`.
+#[allow(clippy::too_many_arguments)]
+pub fn rmsnorm_f32_to_bf16(
+    cache: &KernelCache,
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    x_f32: CUdeviceptr,
+    weight: CUdeviceptr,
+    z: Option<CUdeviceptr>,
+    out_bf16: CUdeviceptr,
+    rows: usize,
+    dim: usize,
+    eps: f32,
+    epilogue: RmsEpilogue,
+) -> OpsResult<()> {
+    if rows == 0 || dim == 0 {
+        return Err(OpsError::InvalidShape(
+            "rmsnorm_f32_to_bf16: zero dimension".into(),
+        ));
+    }
+    if matches!(epilogue, RmsEpilogue::Gated | RmsEpilogue::SigmoidGated) && z.is_none() {
+        return Err(OpsError::InvalidShape(
+            "rmsnorm_f32_to_bf16: gated epilogue requires z tensor".into(),
+        ));
+    }
+    let mut r_u64 = rows as u64;
+    let mut d_u32 = u32::try_from(dim)
+        .map_err(|_| OpsError::InvalidShape("rmsnorm_f32_to_bf16 dim overflows u32".into()))?;
+    let mut eps_val = eps;
+    let mut epi_val = epilogue as i32;
+    let grid_x = u32::try_from(rows).map_err(|_| {
+        OpsError::InvalidShape("rmsnorm_f32_to_bf16 rows overflows u32 grid".into())
+    })?;
+
+    let module = cache.get_or_compile(ctx, MOD_NAME, KERNEL_SRC)?;
+    let func = module.function("rmsnorm_f32_in_bf16_kernel")?;
+    let (mut px, mut pw, mut pz, mut po) = (x_f32, weight, z.unwrap_or(0), out_bf16);
+    let mut params: [*mut c_void; 8] = [
+        (&mut px as *mut CUdeviceptr).cast(),
+        (&mut pw as *mut CUdeviceptr).cast(),
+        (&mut pz as *mut CUdeviceptr).cast(),
+        (&mut po as *mut CUdeviceptr).cast(),
+        (&mut r_u64 as *mut u64).cast(),
+        (&mut d_u32 as *mut u32).cast(),
+        (&mut eps_val as *mut f32).cast(),
+        (&mut epi_val as *mut i32).cast(),
+    ];
+    // SAFETY: Caller ensures `[rows, dim]` FP32 input, `[dim]` BF16 weight, and `[rows, dim]` BF16 output.
+    unsafe { func.launch([grid_x, 1, 1], [block(), 1, 1], 0, stream, &mut params) }?;
     Ok(())
 }
 
@@ -115,7 +171,7 @@ pub fn layer_norm_bf16(
         (&mut eps_val as *mut f32).cast(),
     ];
     // SAFETY: Caller supplies `[rows, dim]` BF16 inputs, `[dim]` weight, and optional `[dim]` bias.
-    unsafe { func.launch([grid_x, 1, 1], [BLOCK, 1, 1], 0, stream, &mut params) }?;
+    unsafe { func.launch([grid_x, 1, 1], [block(), 1, 1], 0, stream, &mut params) }?;
     Ok(())
 }
 
@@ -162,7 +218,7 @@ pub fn rope_1d_bf16(
     theta: f32,
 ) -> OpsResult<()> {
     validate_rope_dims(tokens, q_heads, k_heads, k, head_dim, rotary_dim)?;
-    let total_pairs = tokens * (q_heads + k_heads) * (rotary_dim / 2);
+    let total_pairs = tokens * (rotary_dim / 2);
     let mut t_u32 = tokens as u32;
     let mut qh_u32 = q_heads as u32;
     let mut kh_u32 = k_heads as u32;
@@ -187,8 +243,8 @@ pub fn rope_1d_bf16(
     // SAFETY: Caller supplies `[tokens]` i32 positions and `[tokens, heads, head_dim]` BF16 q/k.
     unsafe {
         func.launch(
-            [grid_1d(total_pairs, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total_pairs, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,
@@ -222,7 +278,7 @@ pub fn mrope_3d_bf16(
             "MRoPE sections {sections:?} must sum to rotary_dim/2={half}"
         )));
     }
-    let total_pairs = tokens * (q_heads + k_heads) * (half as usize);
+    let total_pairs = tokens * (half as usize);
     let mut t_u32 = tokens as u32;
     let mut qh_u32 = q_heads as u32;
     let mut kh_u32 = k_heads as u32;
@@ -253,8 +309,8 @@ pub fn mrope_3d_bf16(
     // SAFETY: Caller ensures `[3, tokens]` i32 positions and `[tokens, heads, head_dim]` BF16 q/k.
     unsafe {
         func.launch(
-            [grid_1d(total_pairs, BLOCK), 1, 1],
-            [BLOCK, 1, 1],
+            [grid_1d(total_pairs, block()), 1, 1],
+            [block(), 1, 1],
             0,
             stream,
             &mut params,

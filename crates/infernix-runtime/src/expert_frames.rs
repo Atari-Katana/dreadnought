@@ -163,12 +163,13 @@ pub fn calibrate_mult_cost_params(
     max_cpu_jobs: u16,
     max_cpu_job_columns: u16,
 ) -> MissCostParams {
+    let rt = &infernix_core::tuning::active_tuning().runtime;
     let pcie =
         if record_bytes > 0 && link_bytes_per_second > 0.0 && link_bytes_per_second.is_finite() {
             (1.0e6 * (record_bytes as f64) / link_bytes_per_second * link_factor)
                 .clamp(1.0, 20_000.0) as f32
         } else {
-            52.0
+            rt.expert_pcie_fallback_us as f32
         };
     let (cpu_base, cpu_per_col) = if cpu_expert_rate > 0.0 && cpu_expert_rate.is_finite() {
         let t1 = 1.0e6 / cpu_expert_rate;
@@ -184,11 +185,14 @@ pub fn calibrate_mult_cost_params(
             )
         }
     } else {
-        (42.0, 16.0)
+        (
+            rt.expert_cpu_base_us as f32,
+            rt.expert_cpu_per_col_us as f32,
+        )
     };
     MissCostParams {
         pcie_expert_us: pcie,
-        gpu_mma_per_col_us: 1.8,
+        gpu_mma_per_col_us: rt.expert_gpu_mma_per_col_us as f32,
         cpu_base_us: cpu_base,
         cpu_per_col_us: cpu_per_col,
         max_cpu_jobs,
@@ -217,8 +221,14 @@ impl LayerSkewController {
         if self.reproducible || !speed_ratio.is_finite() || speed_ratio <= 0.0 {
             return self.live;
         }
-        let target = (speed_ratio as f32).clamp(0.55, 1.80);
-        self.scale = (0.90 * self.scale + 0.10 * target).clamp(0.55, 1.80);
+        let rt = &infernix_core::tuning::active_tuning().runtime;
+        let (lo, hi) = (
+            rt.expert_skew_clamp_min as f32,
+            rt.expert_skew_clamp_max as f32,
+        );
+        let alpha = rt.expert_skew_ewma_alpha as f32;
+        let target = (speed_ratio as f32).clamp(lo, hi);
+        self.scale = ((1.0 - alpha) * self.scale + alpha * target).clamp(lo, hi);
         self.live.pcie_expert_us = self.base.pcie_expert_us * self.scale;
         self.live
     }

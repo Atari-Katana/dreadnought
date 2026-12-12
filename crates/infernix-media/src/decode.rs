@@ -26,12 +26,13 @@ pub struct MediaPolicy {
 
 impl Default for MediaPolicy {
     fn default() -> Self {
+        let m = &infernix_core::tuning::active_tuning().media;
         Self {
-            max_bytes: 256usize << 20,
-            max_decoded_pixels: 64 * 1024 * 1024,
-            max_decoded_video_pixels: 128 * 1024 * 1024,
-            max_video_source_frames: 100_000,
-            max_video_duration_seconds: 600.0,
+            max_bytes: m.max_bytes,
+            max_decoded_pixels: m.max_decoded_pixels,
+            max_decoded_video_pixels: m.max_decoded_video_pixels,
+            max_video_source_frames: m.max_video_source_frames,
+            max_video_duration_seconds: m.max_video_duration_seconds,
             keep_alpha: false,
         }
     }

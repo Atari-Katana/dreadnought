@@ -24,12 +24,13 @@ pub struct VideoDecodeOptions {
 
 impl Default for VideoDecodeOptions {
     fn default() -> Self {
+        let m = &infernix_core::tuning::active_tuning().media;
         Self {
-            max_frames: 64,
-            fps: 2.0,
-            max_width: 1920,
-            max_height: 1080,
-            max_frame_bytes: 64 * 1024 * 1024,
+            max_frames: m.video_max_frames,
+            fps: m.video_fps,
+            max_width: m.video_max_width,
+            max_height: m.video_max_height,
+            max_frame_bytes: m.video_max_frame_bytes,
         }
     }
 }

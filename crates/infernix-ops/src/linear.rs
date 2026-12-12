@@ -4,22 +4,34 @@
 use std::ffi::c_void;
 
 use infernix_core::cuda::{CUdeviceptr, CudaContext, CudaStream};
+use infernix_core::tuning::with_active_tuning;
 use infernix_core::weight::{QType, QuantLayout, WeightGeometry};
 
 use crate::error::{OpsError, OpsResult};
 use crate::kernel_cache::KernelCache;
 
 const ROW_SRC: &str = include_str!("../kernels/linear_row.cu");
-const BLOCK_SRC: &str = include_str!("../kernels/linear_block.cu");
+const BLOCK_SRC: &str = concat!(
+    include_str!("../kernels/quant_dot.cuh"),
+    "\n",
+    include_str!("../kernels/quant_dot_nvfp4.cuh"),
+    "\n",
+    include_str!("../kernels/linear_block.cu")
+);
 const TILED_SRC: &str = include_str!("../kernels/linear_tiled.cu");
 const ROW_MOD: &str = "linear_row.cu";
 const BLOCK_MOD: &str = "linear_block.cu";
 const TILED_MOD: &str = "linear_tiled.cu";
-const BLOCK_THREADS: u32 = 256;
-const TILED_THREADS: u32 = 128;
-const TILED_BM: u32 = 32;
-const TILED_BN: u32 = 64;
-const TILED_MIN_M: usize = 8;
+
+fn bf16_tc_defines(bm: u32, bn: u32, bk: u32, wm: u32, wn: u32) -> [String; 5] {
+    [
+        format!("-DTC_BM={bm}u"),
+        format!("-DTC_BN={bn}u"),
+        format!("-DTC_BK={bk}u"),
+        format!("-DTC_WARPS_M={wm}u"),
+        format!("-DTC_WARPS_N={wn}u"),
+    ]
+}
 
 /// Output scalar precision supported by [`linear`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,8 +74,35 @@ pub fn linear(
     let threads_needed = warps_total
         .checked_mul(32)
         .ok_or_else(|| OpsError::InvalidShape("linear warp thread count overflow".into()))?;
+    let (
+        block_threads,
+        tiled_bm,
+        tiled_bn,
+        tiled_bk,
+        tiled_wm,
+        tiled_wn,
+        tiled_threads,
+        quant_bm,
+        tiled_min_m,
+        gemv_vec4_max_m,
+    ) = with_active_tuning(|t| {
+        let ops = &t.ops;
+        (
+            ops.linear_block_threads,
+            ops.bf16_tc_bm,
+            ops.bf16_tc_bn,
+            ops.bf16_tc_bk,
+            ops.bf16_tc_warps_m,
+            ops.bf16_tc_warps_n,
+            32 * ops.bf16_tc_warps_m * ops.bf16_tc_warps_n,
+            ops.quant_tc_bm,
+            ops.tiled_min_m,
+            ops.gemv_vec4_max_m,
+        )
+    });
+
     let grid_x_u64 = (threads_needed as u64)
-        .div_ceil(u64::from(BLOCK_THREADS))
+        .div_ceil(u64::from(block_threads))
         .max(1);
     let grid_x = u32::try_from(grid_x_u64)
         .ok()
@@ -77,17 +116,22 @@ pub fn linear(
     let mut out_f32 = i32::from(out_dtype == LinearOutDType::F32);
     let (mut px, mut pw, mut po) = (x_bf16, weight_ptr, y_out);
 
-    let use_quant_tc = m_rows >= TILED_MIN_M
+    let is_bf16 = geom.layout == QuantLayout::Contiguous && geom.format == QType::Bf16;
+    let tc_bm = if is_bf16 { tiled_bm } else { quant_bm };
+    let use_quant_tc = m_rows >= tiled_min_m
         && ctx.info().cc_major >= 8
-        && m_u32.div_ceil(TILED_BM) <= u32::from(u16::MAX);
+        && m_u32.div_ceil(tc_bm) <= u32::from(u16::MAX);
 
     match (geom.layout, geom.format) {
         (QuantLayout::Contiguous, QType::Bf16) => {
             if use_quant_tc {
-                let module = cache.get_or_compile(ctx, TILED_MOD, TILED_SRC)?;
+                let module =
+                    cache.get_or_compile_with(ctx, TILED_MOD, TILED_SRC, 1, false, || {
+                        bf16_tc_defines(tiled_bm, tiled_bn, tiled_bk, tiled_wm, tiled_wn).to_vec()
+                    })?;
                 let func = module.function("linear_bf16_tiled_kernel")?;
-                let grid_x_tiled = n_u32.div_ceil(TILED_BN).max(1);
-                let grid_y_tiled = m_u32.div_ceil(TILED_BM).max(1);
+                let grid_x_tiled = n_u32.div_ceil(tiled_bn).max(1);
+                let grid_y_tiled = m_u32.div_ceil(tiled_bm).max(1);
                 let mut params: [*mut c_void; 7] = [
                     (&mut px as *mut CUdeviceptr).cast(),
                     (&mut pw as *mut CUdeviceptr).cast(),
@@ -101,14 +145,16 @@ pub fn linear(
                 unsafe {
                     func.launch(
                         [grid_x_tiled, grid_y_tiled, 1],
-                        [TILED_THREADS, 1, 1],
+                        [tiled_threads, 1, 1],
                         0,
                         stream,
                         &mut params,
                     )
                 }?;
                 Ok(())
-            } else if m_rows < TILED_MIN_M
+            } else if m_rows >= 1
+                && m_rows <= gemv_vec4_max_m
+                && m_rows < tiled_min_m
                 && (k_u32 as usize).is_multiple_of(8)
                 && (x_bf16 & 15) == 0
                 && (weight_ptr & 15) == 0
@@ -142,7 +188,7 @@ pub fn linear(
                 unsafe {
                     func.launch(
                         [grid_x, 1, 1],
-                        [BLOCK_THREADS, 1, 1],
+                        [block_threads, 1, 1],
                         0,
                         stream,
                         &mut params,
@@ -200,7 +246,7 @@ pub fn linear(
             unsafe {
                 func.launch(
                     [grid_x, 1, 1],
-                    [BLOCK_THREADS, 1, 1],
+                    [block_threads, 1, 1],
                     0,
                     stream,
                     &mut params,
@@ -233,7 +279,7 @@ pub fn linear(
             unsafe {
                 func.launch(
                     [grid_x, 1, 1],
-                    [BLOCK_THREADS, 1, 1],
+                    [block_threads, 1, 1],
                     0,
                     stream,
                     &mut params,
@@ -247,11 +293,28 @@ pub fn linear(
                     cache, ctx, stream, x_bf16, weight_ptr, geom, m_rows, y_out, false, out_dtype,
                 );
             }
+            let use_2row = m_rows <= 4
+                && n_u32 >= 2
+                && (k_u32 as usize).is_multiple_of(32)
+                && (x_bf16 & 15) == 0
+                && (weight_ptr & 15) == 0;
             let mut scale_off = geom.scale_offset;
             let mut coeff_off = geom.divisor_offset;
             let mut mul_coeff = i32::from(geom.format == QType::Nvfp4Mul);
             let module = cache.get_or_compile(ctx, BLOCK_MOD, BLOCK_SRC)?;
-            let func = module.function("linear_nvfp4_block_scale_kernel")?;
+            let (kname, launch_gx) = if use_2row {
+                let row_pairs = (n_u32 as usize).div_ceil(2);
+                let gx = u32::try_from(
+                    (m_rows * row_pairs * 32)
+                        .div_ceil(block_threads as usize)
+                        .max(1),
+                )
+                .map_err(|_| OpsError::InvalidShape("grid_x exceeds CUDA limit".into()))?;
+                ("linear_nvfp4_block_scale_2row_kernel", gx)
+            } else {
+                ("linear_nvfp4_block_scale_kernel", grid_x)
+            };
+            let func = module.function(kname)?;
             let mut params: [*mut c_void; 10] = [
                 (&mut px as *mut CUdeviceptr).cast(),
                 (&mut pw as *mut CUdeviceptr).cast(),
@@ -267,8 +330,8 @@ pub fn linear(
             // SAFETY: Matches `BlockScaleK16M128x4` device buffer geometry.
             unsafe {
                 func.launch(
-                    [grid_x, 1, 1],
-                    [BLOCK_THREADS, 1, 1],
+                    [launch_gx, 1, 1],
+                    [block_threads, 1, 1],
                     0,
                     stream,
                     &mut params,
@@ -299,7 +362,7 @@ pub fn linear(
             unsafe {
                 func.launch(
                     [grid_x, 1, 1],
-                    [BLOCK_THREADS, 1, 1],
+                    [block_threads, 1, 1],
                     0,
                     stream,
                     &mut params,
@@ -330,7 +393,7 @@ pub fn linear(
             unsafe {
                 func.launch(
                     [grid_x, 1, 1],
-                    [BLOCK_THREADS, 1, 1],
+                    [block_threads, 1, 1],
                     0,
                     stream,
                     &mut params,

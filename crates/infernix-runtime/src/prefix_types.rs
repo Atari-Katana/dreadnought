@@ -62,10 +62,11 @@ pub struct PrefixIndexConfig {
 
 impl Default for PrefixIndexConfig {
     fn default() -> Self {
+        let rt = &infernix_core::tuning::active_tuning().runtime;
         Self {
-            max_nodes: 4096,
-            max_snapshots: 512,
-            host_slabs: 4096,
+            max_nodes: rt.prefix_max_nodes,
+            max_snapshots: rt.prefix_max_snapshots,
+            host_slabs: rt.prefix_host_slabs,
             cost: CacheCostModel::default(),
         }
     }

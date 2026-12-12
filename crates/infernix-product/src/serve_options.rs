@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use infernix_core::kv_format::KvCacheStorage;
+use infernix_core::tuning::active_tuning;
 use infernix_models::load_options::EnginePurpose;
 use infernix_runtime::fast_paths::FastPath;
 use infernix_runtime::types::{EngineOptions, KvCapacityPolicy, LogitsDtype, SpeculativeOptions};
@@ -58,34 +59,48 @@ pub struct ServeOptions {
 
 impl Default for ServeOptions {
     fn default() -> Self {
+        let t = active_tuning();
+        let kv_cache = KvCacheStorage::parse_cli_name(&t.runtime.default_kv_format)
+            .unwrap_or(KvCacheStorage::BFloat16);
+        let logits_dtype = if t.runtime.default_logits_dtype.eq_ignore_ascii_case("bf16") {
+            LogitsDtype::Bf16
+        } else {
+            LogitsDtype::Fp32
+        };
+        let fast_paths = t
+            .runtime
+            .fast_paths
+            .iter()
+            .filter_map(|s| FastPath::parse(s))
+            .collect();
         Self {
             help_requested: false,
             plan_path: None,
             artifact_path: PathBuf::new(),
             host: "127.0.0.1".into(),
-            port: 1337,
+            port: t.product.serve_default_port,
             api_key: String::new(),
             model_id_override: None,
             causal_scoring: false,
-            max_concurrency: 1,
-            decision_lanes: 0,
-            max_queued: 64,
-            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
-            response_store_max_records: DEFAULT_RESPONSE_STORE_RECORDS,
-            response_store_max_bytes: DEFAULT_RESPONSE_STORE_BYTES,
-            max_context: 8192,
+            max_concurrency: t.runtime.concurrency,
+            decision_lanes: t.runtime.decision_lanes,
+            max_queued: t.runtime.max_queued,
+            max_request_bytes: t.serving.max_request_bytes,
+            response_store_max_records: t.serving.response_store_max_records,
+            response_store_max_bytes: t.serving.response_store_max_bytes,
+            max_context: t.product.serve_default_max_context,
             max_context_auto: false,
-            kv_capacity: KvCapacityPolicy::explicit_capacity(8192),
-            kv_cache: KvCacheStorage::BFloat16,
-            logits_dtype: LogitsDtype::Fp32,
-            prefill_chunk: 512,
+            kv_capacity: KvCapacityPolicy::explicit_capacity(t.product.serve_default_kv_capacity),
+            kv_cache,
+            logits_dtype,
+            prefill_chunk: t.runtime.prefill_chunk_size as u32,
             device: 0,
             speculative: SpeculativeOptions::default(),
             lora_path: None,
             ablate_sidecar_path: None,
             dynamic_ablation: false,
             fast_paths_enabled: true,
-            fast_paths: Vec::new(),
+            fast_paths,
             fast_path_exclusions: Vec::new(),
             reproducible: false,
             allow_prefix_reuse: true,
@@ -291,6 +306,21 @@ const SERVE_SCHEMA: &[ConfigOption] = &[
         takes_value: true,
         repeatable: false,
     },
+    ConfigOption {
+        name: "--response-store-max-records",
+        takes_value: true,
+        repeatable: false,
+    },
+    ConfigOption {
+        name: "--response-store-max-bytes",
+        takes_value: true,
+        repeatable: false,
+    },
+    ConfigOption {
+        name: "--tuning-profile",
+        takes_value: true,
+        repeatable: false,
+    },
 ];
 
 pub fn find_serve_option(name: &str) -> Option<&'static ConfigOption> {
@@ -298,6 +328,12 @@ pub fn find_serve_option(name: &str) -> Option<&'static ConfigOption> {
 }
 
 pub fn parse_serve_options(raw_args: &[String]) -> ProductResult<ServeOptions> {
+    if !raw_args
+        .iter()
+        .any(|a| a == "--help" || a == "-h" || a == "--version")
+    {
+        crate::default_model::init_tuning_from_args(raw_args)?;
+    }
     let prog = ConfigProgram {
         table: "serve",
         other_table: "cli",
@@ -406,6 +442,15 @@ pub fn parse_serve_options(raw_args: &[String]) -> ProductResult<ServeOptions> {
             "--prefix-reuse" => out.allow_prefix_reuse = parse_toggle_bool(&next(&mut i, a)?, a)?,
             "--prefix-cache-file" => out.prefix_cache_file = Some(PathBuf::from(next(&mut i, a)?)),
             "--request-log-jsonl" => out.request_log_jsonl = Some(PathBuf::from(next(&mut i, a)?)),
+            "--response-store-max-records" => {
+                out.response_store_max_records = parse_u32_pos(&next(&mut i, a)?, a)? as usize;
+            }
+            "--response-store-max-bytes" => {
+                out.response_store_max_bytes = parse_u32_pos(&next(&mut i, a)?, a)? as usize;
+            }
+            "--tuning-profile" => {
+                let _ = next(&mut i, a)?;
+            }
             other => {
                 return Err(ProductError::InvalidArgument(format!(
                     "unknown serve option '{other}'"

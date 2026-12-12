@@ -7,6 +7,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use infernix_core::content_hash::fast_hash64;
+use infernix_core::tuning::active_tuning;
 use infernix_core::weight::{QType, QuantLayout, weight_geometry};
 use serde_json::{Map, Value, json};
 
@@ -56,7 +57,7 @@ impl Default for ArtifactWriteOptions {
             uses: Vec::new(),
             metadata: Map::new(),
             provenance: Map::new(),
-            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_file_bytes: active_tuning().artifact.default_max_file_bytes,
             artifact_id: None,
         }
     }

@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use crate::error::{RuntimeError, RuntimeResult};
-use crate::types::{DEFAULT_SERVICE_QUANTUM_NS, MAX_CONCURRENCY};
+use crate::types::MAX_CONCURRENCY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestSlotState {
@@ -72,7 +72,11 @@ pub struct Scheduler {
 
 impl Default for Scheduler {
     fn default() -> Self {
-        Self::new(DEFAULT_SERVICE_QUANTUM_NS)
+        Self::new(
+            infernix_core::tuning::active_tuning()
+                .runtime
+                .service_quantum_ns,
+        )
     }
 }
 
@@ -148,7 +152,11 @@ impl Scheduler {
         } else {
             0
         };
-        rem - ((waited / 2) as i64)
+        let div = infernix_core::tuning::active_tuning()
+            .runtime
+            .prefill_aging_divisor
+            .max(1);
+        rem - ((waited / div) as i64)
     }
 
     pub fn next_prefill(

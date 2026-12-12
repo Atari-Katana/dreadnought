@@ -21,4 +21,5 @@ pub mod state;
 pub mod store;
 pub mod supervisor;
 pub mod telemetry;
+pub mod tuning_api;
 pub mod types;
