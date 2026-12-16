@@ -407,15 +407,15 @@ impl GrammarSession {
     pub fn fill_token_bitmask(&self, tok: &Tokenizer, eos_tokens: &[i32], bitmask: &mut [u32]) {
         bitmask.fill(0);
         let limit = tok.vocab_size().min(bitmask.len().saturating_mul(32));
-        let first_bytes = match &self.inner {
-            InnerMatcher::Regex { matcher, .. } | InnerMatcher::Gbnf { matcher, .. } => {
-                Some(matcher.allowed_first_bytes())
-            }
-            InnerMatcher::Choice { .. } => None,
-        };
+        if matches!(self.phase, SessionPhase::InContent)
+            && let InnerMatcher::Regex { matcher, .. } | InnerMatcher::Gbnf { matcher, .. } =
+                &self.inner
+        {
+            matcher.fill_vocab_bitmask(tok, eos_tokens, bitmask, limit);
+            return;
+        }
         for id in 0..limit {
-            let tid = id as i32;
-            if self.can_accept_token_with_first(tok, eos_tokens, tid, first_bytes.as_ref()) {
+            if self.can_accept_token_with_first(tok, eos_tokens, id as i32, None) {
                 bitmask[id >> 5] |= 1u32 << (id & 31);
             }
         }

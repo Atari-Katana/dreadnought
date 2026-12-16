@@ -298,3 +298,33 @@ fn jinja_template_renders_qwen_chat_with_tools_and_role_lowering() {
     assert!(out.text.contains("<|im_start|>assistant\n"));
     assert!(!out.literal_spans.is_empty());
 }
+
+#[test]
+fn qwen35_chat_template_renders_non_thinking_generation_prompt() {
+    let fallback = r#"{%- for message in messages -%}{{- '<|im_start|>' + message.role + '\n' + (message.content|strip) + '<|im_end|>\n' -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- if enable_thinking is defined and enable_thinking is false -%}{{- '<think>\n\n</think>\n\n' -}}{%- else -%}{{- '<think>\n' -}}{%- endif -%}{%- endif -%}"#;
+    let model_tmpl =
+        std::path::Path::new("/home/davidjackson/models/Qwen3.5-9B/chat_template.jinja");
+    let src = if model_tmpl.exists() {
+        std::fs::read_to_string(model_tmpl).expect("read Qwen3.5 chat_template.jinja")
+    } else {
+        fallback.to_owned()
+    };
+
+    let tpl = JinjaTemplate::new(src, "chat_template".to_owned()).expect("compile Qwen3.5 jinja");
+    let ctx = json!({
+        "messages": [
+            { "role": "system", "content": "You are Companion." },
+            { "role": "user", "content": "Hello!" }
+        ],
+        "tools": [],
+        "add_generation_prompt": true,
+        "enable_thinking": false
+    });
+    let out = tpl.render(&ctx).expect("render Qwen3.5 template");
+    assert!(
+        out.text
+            .ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+        "expected closed empty <think> block when enable_thinking=false, got tail: {:?}",
+        &out.text[out.text.len().saturating_sub(80)..]
+    );
+}

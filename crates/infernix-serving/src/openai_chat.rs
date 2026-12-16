@@ -279,26 +279,20 @@ pub async fn handle_chat_completions(
             None,
             None,
         );
+        let dec =
+            crate::stream_decode::StreamTokenDecoder::new_shared(ctx_stream.tokenizer.clone());
         let cb: Option<Box<dyn FnMut(infernix_runtime::types::GenerationTokenEvent) + Send>> =
             if has_tools {
                 None
             } else {
-                let (tx_tok, ctx_tok, mid_tok, cid_tok) = (
-                    tx.clone(),
-                    Arc::clone(&ctx_stream),
-                    mid.clone(),
-                    cid.clone(),
-                );
+                let (tx_tok, dec_tok, mid_tok, cid_tok) =
+                    (tx.clone(), Arc::clone(&dec), mid.clone(), cid.clone());
                 Some(Box::new(move |ev| {
-                    send_chat_chunk(
-                        &tx_tok,
-                        &cid_tok,
-                        created,
-                        &mid_tok,
-                        json!({"content": ctx_tok.decode_one_token(ev.token_id)}),
-                        None,
-                        None,
+                    let delta = crate::stream_decode::StreamTokenDecoder::push_shared(
+                        &dec_tok,
+                        ev.token_id,
                     );
+                    emit_chat_text(&tx_tok, &cid_tok, created, &mid_tok, &delta);
                 }))
             };
         match ctx_stream.engine.submit(req, cb) {
@@ -314,28 +308,10 @@ pub async fn handle_chat_completions(
                         if let Some(det) =
                             guard.check_with_generated(&body, "messages", &parsed.tool_calls)
                         {
-                            send_chat_chunk(
-                                &tx,
-                                &cid,
-                                created,
-                                &mid,
-                                json!({"content": det.message}),
-                                None,
-                                None,
-                            );
+                            emit_chat_text(&tx, &cid, created, &mid, &det.message);
                             eff_reason = FinishReason::Stop;
                         } else {
-                            if !parsed.text.is_empty() {
-                                send_chat_chunk(
-                                    &tx,
-                                    &cid,
-                                    created,
-                                    &mid,
-                                    json!({"content": parsed.text}),
-                                    None,
-                                    None,
-                                );
-                            }
+                            emit_chat_text(&tx, &cid, created, &mid, &parsed.text);
                             if !parsed.tool_calls.is_empty()
                                 && res.finish_reason != FinishReason::Cancelled
                             {
@@ -351,6 +327,9 @@ pub async fn handle_chat_completions(
                                 }
                             }
                         }
+                    } else {
+                        let tail = crate::stream_decode::StreamTokenDecoder::finish_shared(&dec);
+                        emit_chat_text(&tx, &cid, created, &mid, &tail);
                     }
                     let usage = json!({"prompt_tokens": res.prompt_tokens, "completion_tokens": res.completion_tokens, "total_tokens": res.prompt_tokens + res.completion_tokens});
                     send_chat_chunk(
@@ -400,6 +379,18 @@ fn chat_sync_json(
         "choices": [{ "index": 0, "message": message, "finish_reason": finish_reason_openai(reason) }],
         "usage": { "prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c, "prompt_tokens_details": { "cached_tokens": cached } }
     })).into_response()
+}
+
+fn emit_chat_text(
+    tx: &tokio::sync::mpsc::UnboundedSender<Result<Event, Infallible>>,
+    cid: &str,
+    created: u64,
+    mid: &str,
+    text: &str,
+) {
+    if !text.is_empty() {
+        send_chat_chunk(tx, cid, created, mid, json!({"content": text}), None, None);
+    }
 }
 
 fn send_chat_chunk(

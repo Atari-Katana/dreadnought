@@ -181,6 +181,11 @@ impl ServingContext {
         self.decode_tokens(&[token_id])
     }
 
+    /// Creates an incremental UTF-8 stream decoder for SSE token emission.
+    pub fn new_stream_decoder(&self) -> crate::stream_decode::StreamTokenDecoder {
+        crate::stream_decode::StreamTokenDecoder::new(self.tokenizer.clone())
+    }
+
     pub fn compile_constraint(
         &self,
         constraint: &OutputConstraint,
@@ -245,12 +250,7 @@ fn load_text_resources(path: &std::path::Path) -> (Option<Arc<Tokenizer>>, Optio
             let pipe = qwen_tokenizer_pipeline(&json).ok()?;
             Tokenizer::from_json(&json, pipe).ok().map(Arc::new)
         });
-    let tmpl = dir
-        .components
-        .get("text")
-        .and_then(|c| c.config.get("chat_template"))
-        .and_then(Value::as_str)
-        .and_then(|src| JinjaTemplate::new(src.to_owned(), "chat_template".to_owned()).ok());
+    let tmpl = crate::stream_decode::load_chat_template(&reader);
     (tok, tmpl)
 }
 

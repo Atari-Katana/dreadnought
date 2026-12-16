@@ -218,13 +218,17 @@ pub async fn handle_responses_create(
                 json!({"type": "response.content_part.added", "item_id": mid, "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}),
             );
         }
+        let dec = crate::stream_decode::StreamTokenDecoder::new_shared(ctx_s.tokenizer.clone());
         let cb: Option<Box<dyn FnMut(infernix_runtime::types::GenerationTokenEvent) + Send>> = streamed_msg_id.as_ref().map(|mid| {
-            let (tx_t, ctx_t, seq_t, mid_t) = (tx.clone(), Arc::clone(&ctx_s), Arc::clone(&seq), mid.clone());
+            let (tx_t, dec_t, seq_t, mid_t) = (tx.clone(), Arc::clone(&dec), Arc::clone(&seq), mid.clone());
             Box::new(move |ev: infernix_runtime::types::GenerationTokenEvent| {
-                let n = seq_t.fetch_add(1, Ordering::Relaxed);
-                let _ = tx_t.send(Ok(Event::default().event("response.output_text.delta").data(
-                    json!({"type": "response.output_text.delta", "sequence_number": n, "item_id": mid_t, "output_index": 0, "content_index": 0, "delta": ctx_t.decode_one_token(ev.token_id)}).to_string()
-                )));
+                let delta = crate::stream_decode::StreamTokenDecoder::push_shared(&dec_t, ev.token_id);
+                if !delta.is_empty() {
+                    let n = seq_t.fetch_add(1, Ordering::Relaxed);
+                    let _ = tx_t.send(Ok(Event::default().event("response.output_text.delta").data(
+                        json!({"type": "response.output_text.delta", "sequence_number": n, "item_id": mid_t, "output_index": 0, "content_index": 0, "delta": delta}).to_string()
+                    )));
+                }
             }) as Box<dyn FnMut(_) + Send>
         });
 
@@ -252,6 +256,13 @@ pub async fn handle_responses_create(
                         }
                     } else {
                         let mid = streamed_msg_id.unwrap_or_else(|| next_id("msg"));
+                        let tail = crate::stream_decode::StreamTokenDecoder::finish_shared(&dec);
+                        if !tail.is_empty() {
+                            send_seq(
+                                "response.output_text.delta",
+                                json!({"type": "response.output_text.delta", "item_id": mid, "output_index": 0, "content_index": 0, "delta": tail}),
+                            );
+                        }
                         let item = json!({"id": mid, "type": "message", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": full, "annotations": []}]});
                         seq.store(cur_seq, Ordering::Relaxed);
                         send_seq(

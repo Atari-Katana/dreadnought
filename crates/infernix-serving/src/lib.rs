@@ -14,6 +14,7 @@ pub mod prompt_bridge;
 pub mod responses_store;
 pub mod score_route;
 pub mod server;
+pub mod stream_decode;
 pub mod tool_calls;
 pub mod tool_search;
 pub mod tool_search_bm25;

@@ -252,6 +252,7 @@ pub async fn handle_anthropic_messages(
             &tx,
             json!({"type": "message_start", "message": {"id": mid, "type": "message", "role": "assistant", "model": ctx_s.model_id, "content": [], "stop_reason": null, "usage": {"input_tokens": in_toks, "output_tokens": 0}}}),
         );
+        let dec = Arc::new(std::sync::Mutex::new(ctx_s.new_stream_decoder()));
         let cb: Option<Box<dyn FnMut(infernix_runtime::types::GenerationTokenEvent) + Send>> =
             if buffer_output {
                 None
@@ -260,12 +261,17 @@ pub async fn handle_anthropic_messages(
                     &tx,
                     json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
                 );
-                let (tx_t, ctx_t) = (tx.clone(), Arc::clone(&ctx_s));
+                let (tx_t, dec_t) = (tx.clone(), Arc::clone(&dec));
                 Some(Box::new(move |ev| {
-                    send_ev(
-                        &tx_t,
-                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": ctx_t.decode_one_token(ev.token_id)}}),
-                    );
+                    let text = dec_t
+                        .lock()
+                        .map_or_else(|_| String::new(), |mut d| d.push_token(ev.token_id));
+                    if !text.is_empty() {
+                        send_ev(
+                            &tx_t,
+                            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+                        );
+                    }
                 }))
             };
         match ctx_s.engine.submit(req, cb) {
@@ -321,6 +327,13 @@ pub async fn handle_anthropic_messages(
                         emit_anthropic_tool_use_sse(&tx, idx, &client_calls);
                         sr
                     } else {
+                        let tail = dec.lock().ok().map(|mut d| d.finish()).unwrap_or_default();
+                        if !tail.is_empty() {
+                            send_ev(
+                                &tx,
+                                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": tail}}),
+                            );
+                        }
                         send_ev(&tx, json!({"type": "content_block_stop", "index": 0}));
                         stop_reason_anthropic(res.finish_reason)
                     };
