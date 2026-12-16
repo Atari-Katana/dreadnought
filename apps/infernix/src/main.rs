@@ -212,6 +212,9 @@ fn run_cli() -> Result<(), String> {
         tokenizer: tok.clone(),
         compiled_grammar,
         reasoning_ban: ReasoningBan::inactive(),
+        beacon_ratio: None,
+        kv_sink_tokens: None,
+        kv_window_tokens: None,
     };
 
     let t0 = Instant::now();

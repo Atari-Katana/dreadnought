@@ -46,13 +46,14 @@ pub struct ActiveLane {
     pub pinned_snap: Option<SnapshotRef>,
     pub gdn_backup: Option<GdnDeviceBackup>,
     pub mask_scratch: Vec<u32>,
+    pub beacon: crate::lane_beacon::LaneBeaconState,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn init_active_lane(
     id: u64,
     admission_bypasses: u32,
-    req: GenerationRequest,
+    mut req: GenerationRequest,
     cancelled: Arc<AtomicBool>,
     on_token: Option<TokenCallback>,
     done_tx: CompletionTx,
@@ -66,16 +67,10 @@ pub fn init_active_lane(
     stats: &Mutex<RuntimeStats>,
 ) -> Result<ActiveLane, (CompletionTx, RuntimeError)> {
     let rt = &infernix_core::tuning::active_tuning().runtime;
-    let needed_seq =
-        req.prompt_tokens.len() + req.max_tokens as usize + rt.lane_admission_slack_tokens;
-    if needed_seq > max_seq {
-        return Err((
-            done_tx,
-            RuntimeError::CapacityRefused(format!(
-                "prompt+max_tokens ({needed_seq}) exceeds configured KV capacity ({max_seq})"
-            )),
-        ));
-    }
+    let beacon = match crate::lane_beacon::resolve_lane_beacon(&mut req, model, max_seq, rt.lane_admission_slack_tokens) {
+        Ok(b) => b,
+        Err(e) => return Err((done_tx, e)),
+    };
     let mut lane_state = match lane_pool.pop() {
         Some(mut reused) => {
             if let Err(e) = reused.reset_for_reuse(stream) {
@@ -163,6 +158,7 @@ pub fn init_active_lane(
         pinned_snap,
         gdn_backup: None,
         mask_scratch: Vec::new(),
+        beacon,
     })
 }
 
@@ -175,9 +171,20 @@ pub fn run_prefill_chunk(
     chunk_max: usize,
     apply_ablate_default: bool,
 ) -> RuntimeResult<u32> {
-    let end = (active.prefill_cursor + chunk_max.max(1)).min(active.req.prompt_tokens.len());
-    let chunk = &active.req.prompt_tokens[active.prefill_cursor..end];
     let ablate = active.req.apply_ablate.unwrap_or(apply_ablate_default);
+    if let Some(consumed) = crate::lane_beacon::maybe_compress_prefill_chunk(
+        &mut active.beacon, ctx, stream, model, &mut active.lane_state, &active.req.prompt_tokens, active.prefill_cursor, ablate,
+    )? {
+        active.prefill_cursor += consumed;
+        active.sched.prefill_remaining_tokens = (active.req.prompt_tokens.len() - active.prefill_cursor) as u32;
+        crate::lane_beacon::maybe_evict_kv(&mut active.beacon, ctx, stream, model, &mut active.lane_state, false)?;
+        return Ok(consumed as u32);
+    }
+    let eff_max = crate::lane_beacon::effective_prefill_chunk_max(
+        active.beacon, chunk_max, active.lane_state.past_len(), active.req.prompt_tokens.len() - active.prefill_cursor,
+    );
+    let end = (active.prefill_cursor + eff_max).min(active.req.prompt_tokens.len());
+    let chunk = &active.req.prompt_tokens[active.prefill_cursor..end];
     let is_final = end == active.req.prompt_tokens.len();
     if !is_final {
         model.forward_prefill_discard(ctx, stream, &mut active.lane_state, chunk, ablate)?;
@@ -204,6 +211,7 @@ pub fn run_prefill_chunk(
     }
     active.prefill_cursor = end;
     active.sched.prefill_remaining_tokens = (active.req.prompt_tokens.len() - end) as u32;
+    crate::lane_beacon::maybe_evict_kv(&mut active.beacon, ctx, stream, model, &mut active.lane_state, is_final)?;
     if is_final {
         active.sched.state = if active.req.max_tokens == 0 {
             RequestSlotState::Finished
@@ -242,8 +250,9 @@ pub fn decode_one_lane(
     }
 
     if active.pending_logits.is_none() {
+        crate::lane_beacon::maybe_evict_kv(&mut active.beacon, ctx, stream, model, &mut active.lane_state, true)?;
         let last_tok = *active.full_hist.last().unwrap();
-        let (draft, draft_probs) = if rem_gen > 1 && active.grammar.is_none() {
+        let (draft, draft_probs) = if rem_gen > 1 && active.grammar.is_none() && !active.beacon.active() {
             if model.drafter.is_some() {
                 let steps =
                     calibrated_neural_steps(calibration, model.drafter_default_steps(), rem_gen);

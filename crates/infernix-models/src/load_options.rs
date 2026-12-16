@@ -80,6 +80,11 @@ pub struct LoadOptions {
     pub hc_q8_repack: bool,
     pub prompt_q8: bool,
     pub q8_weights: bool,
+    pub beacon_adapter: Option<PathBuf>,
+    pub beacon_interval: usize,
+    pub beacon_ratio: usize,
+    pub kv_sink_tokens: usize,
+    pub kv_window_tokens: usize,
 }
 
 impl Default for LoadOptions {
@@ -120,6 +125,11 @@ impl Default for LoadOptions {
             hc_q8_repack: false,
             prompt_q8: false,
             q8_weights: false,
+            beacon_adapter: None,
+            beacon_interval: 1024,
+            beacon_ratio: 0,
+            kv_sink_tokens: 0,
+            kv_window_tokens: 0,
         }
     }
 }

@@ -26,7 +26,7 @@ pub use crate::model_snapshot::{
     HostStateSnapshot, LaneState, TargetState, inspect_artifact_metadata, inspect_reader_metadata,
 };
 use crate::sampling::log_softmax_row;
-use crate::types::{ModelMetadata, ScoreResult};
+use crate::types::{BeaconPolicy, ModelMetadata, ScoreResult};
 
 pub enum TargetModel {
     Qwen3_5(Qwen3_5Model),
@@ -38,6 +38,7 @@ pub struct LoadedModel {
     pub target: TargetModel,
     pub drafter: Option<DrafterModel>,
     pub kv_format: KvCacheStorage,
+    pub beacon: BeaconPolicy,
 }
 
 impl LoadedModel {
@@ -101,14 +102,66 @@ impl LoadedModel {
         let (store, head, _) = target.weights_ref();
         let dm = target.drafter_meta();
         let drafter = DrafterModel::load(ctx, &st, reader.directory(), store, head, dm, opts)?;
+        let beacon = BeaconPolicy {
+            adapter_path: opts.beacon_adapter.clone(),
+            interval: opts.beacon_interval,
+            ratio: opts.beacon_ratio,
+            kv_sink_tokens: opts.kv_sink_tokens,
+            kv_window_tokens: opts.kv_window_tokens,
+        };
         Ok((
             Self {
                 target,
                 drafter,
                 kv_format,
+                beacon,
             },
             meta,
         ))
+    }
+
+    pub fn has_beacon_adapter(&self) -> bool {
+        matches!(
+            &self.target,
+            TargetModel::Qwen3_5(m) if m.weights.beacon_adapter.is_some()
+        )
+    }
+
+    pub fn compress_interval_with_beacons(
+        &self,
+        ctx: &CudaContext,
+        st: &CudaStream,
+        lane: &mut LaneState,
+        raw_tokens: &[i32],
+        ratio: usize,
+        ablate: bool,
+    ) -> RuntimeResult<usize> {
+        match (&self.target, &mut lane.target) {
+            (TargetModel::Qwen3_5(m), TargetState::Qwen3_5(s)) => Ok(m
+                .compress_interval_with_beacons(ctx, st, s, raw_tokens, ratio, ablate)?),
+            _ => Err(RuntimeError::InvalidOptions(
+                "Activation Beacon compression is currently supported only on Qwen3.5 models"
+                    .into(),
+            )),
+        }
+    }
+
+    pub fn evict_kv_with_sink(
+        &self,
+        ctx: &CudaContext,
+        st: &CudaStream,
+        lane: &mut LaneState,
+        sink_tokens: usize,
+        keep_recent: usize,
+    ) -> RuntimeResult<usize> {
+        match (&self.target, &mut lane.target) {
+            (TargetModel::Qwen3_5(m), TargetState::Qwen3_5(s)) => {
+                Ok(m.evict_kv_with_sink(ctx, st, s, sink_tokens, keep_recent)?)
+            }
+            _ => Err(RuntimeError::InvalidOptions(
+                "Sink/Register KV eviction is currently supported only on Qwen3.5 models".into(),
+            )),
+        }
     }
 
     pub fn new_state(&self, ctx: &CudaContext, max_seq_len: usize) -> RuntimeResult<LaneState> {

@@ -3,6 +3,7 @@
 
 pub mod anthropic_messages;
 pub mod auth_cors;
+pub mod beacon_params;
 pub mod citations;
 pub mod compact;
 pub mod decide;

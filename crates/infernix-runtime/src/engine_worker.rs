@@ -292,7 +292,7 @@ impl EngineWorkerState {
                     self.prefix_index.unpin_path(sr);
                 }
                 self.scheduler.finished(a.sched.id);
-                self.shared.stats.lock().unwrap().cancelled_requests += 1;
+                crate::lane_beacon::record_lane_stats(&self.shared.stats, true, a.beacon);
                 let completion_tokens = a.generated.len() as u32;
                 self.lane_pool.push(a.lane_state);
                 let _ = a.done_tx.send(Ok(GenerationResult {
@@ -456,7 +456,7 @@ impl EngineWorkerState {
                 }
             }
 
-            self.shared.stats.lock().unwrap().completed_requests += 1;
+            crate::lane_beacon::record_lane_stats(&self.shared.stats, false, a.beacon);
             self.lane_pool.push(a.lane_state);
             let _ = a.done_tx.send(Ok(GenerationResult {
                 tokens: a.generated,
@@ -475,26 +475,18 @@ impl EngineWorkerState {
         let msg = err.to_string();
         for slot in &mut self.slots {
             if let Some(a) = slot.take() {
-                let _ = a
-                    .done_tx
-                    .send(Err(RuntimeError::InvalidOptions(msg.clone())));
+                let _ = a.done_tx.send(Err(RuntimeError::InvalidOptions(msg.clone())));
             }
         }
         let mut q = self.shared.queue.lock().unwrap();
         while let Some(g) = q.fresh.pop_front() {
-            let _ = g
-                .done_tx
-                .send(Err(RuntimeError::InvalidOptions(msg.clone())));
+            let _ = g.done_tx.send(Err(RuntimeError::InvalidOptions(msg.clone())));
         }
         while let Some(s) = q.score_jobs.pop_front() {
-            let _ = s
-                .done_tx
-                .send(Err(RuntimeError::InvalidOptions(msg.clone())));
+            let _ = s.done_tx.send(Err(RuntimeError::InvalidOptions(msg.clone())));
         }
         while let Some(l) = q.logits_jobs.pop_front() {
-            let _ = l
-                .done_tx
-                .send(Err(RuntimeError::InvalidOptions(msg.clone())));
+            let _ = l.done_tx.send(Err(RuntimeError::InvalidOptions(msg.clone())));
         }
     }
 }

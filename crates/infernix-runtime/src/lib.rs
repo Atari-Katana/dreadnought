@@ -8,6 +8,7 @@ pub mod expert_frames;
 pub mod expert_offload;
 pub mod fast_paths;
 pub mod kv_capacity;
+pub mod lane_beacon;
 pub mod lane_exec;
 pub mod model_program;
 pub mod model_snapshot;

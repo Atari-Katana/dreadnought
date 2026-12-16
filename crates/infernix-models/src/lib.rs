@@ -3,6 +3,8 @@
 
 pub mod ablate;
 pub mod attn_layer;
+pub mod beacon_forward;
+pub mod beacon_weights;
 pub mod config_json;
 pub mod drafter_block;
 pub mod drafter_config;
@@ -20,6 +22,7 @@ pub mod inkling2_config;
 pub mod inkling2_forward;
 pub mod inkling2_weights;
 pub(crate) mod kv_dispatch;
+pub mod kv_evict;
 pub mod kv_snapshot;
 pub mod kv_state;
 pub mod load_options;

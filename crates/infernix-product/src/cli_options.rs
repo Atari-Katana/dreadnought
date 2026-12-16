@@ -6,8 +6,11 @@ use infernix_core::kv_format::KvCacheStorage;
 use infernix_core::tuning::active_tuning;
 use infernix_runtime::fast_paths::FastPath;
 use infernix_runtime::types::{
-    EngineOptions, KvCapacityPolicy, LogitsDtype, SamplingOverrides, SpeculativeOptions,
+    BeaconPolicy, EngineOptions, KvCapacityPolicy, LogitsDtype, SamplingOverrides,
+    SpeculativeOptions,
 };
+
+use crate::beacon_options::{BEACON_SCHEMA, try_apply_beacon_flag};
 
 use crate::config_file::{ConfigOption, ConfigProgram, read_program_arguments};
 use crate::error::{ProductError, ProductResult};
@@ -23,6 +26,7 @@ pub struct CliOptions {
     pub lora_path: Option<PathBuf>,
     pub ablate_sidecar_path: Option<PathBuf>,
     pub dynamic_ablation: bool,
+    pub beacon: BeaconPolicy,
     pub prompt: String,
     pub messages_path: Option<PathBuf>,
     pub grammar_path: Option<PathBuf>,
@@ -76,6 +80,7 @@ impl Default for CliOptions {
             lora_path: None,
             ablate_sidecar_path: None,
             dynamic_ablation: false,
+            beacon: BeaconPolicy::default(),
             prompt: String::new(),
             messages_path: None,
             grammar_path: None,
@@ -132,6 +137,7 @@ impl CliOptions {
             lora: self.lora_path.clone(),
             ablate: self.ablate_sidecar_path.clone(),
             apply_ablate_default: self.ablate_sidecar_path.is_some() && !self.dynamic_ablation,
+            beacon: self.beacon.clone(),
             ..EngineOptions::default()
         }
     }
@@ -331,7 +337,7 @@ const CLI_SCHEMA: &[ConfigOption] = &[
 ];
 
 pub fn find_cli_option(name: &str) -> Option<&'static ConfigOption> {
-    CLI_SCHEMA.iter().find(|o| o.name == name)
+    CLI_SCHEMA.iter().chain(BEACON_SCHEMA.iter()).find(|o| o.name == name)
 }
 
 pub fn parse_cli_options(raw_args: &[String]) -> ProductResult<CliOptions> {
@@ -420,12 +426,8 @@ pub fn parse_cli_options(raw_args: &[String]) -> ProductResult<CliOptions> {
             "--ngram-draft-tokens" => {
                 out.speculative.ngram_draft_tokens = parse_u32_pos(&next(&mut i, a)?, a)?
             }
-            "--fast-path" => out
-                .fast_paths
-                .push(parse_fast_path_name(&next(&mut i, a)?)?),
-            "--no-fast-path" => out
-                .fast_path_exclusions
-                .push(parse_fast_path_name(&next(&mut i, a)?)?),
+            "--fast-path" => out.fast_paths.push(parse_fast_path_name(&next(&mut i, a)?)?),
+            "--no-fast-path" => out.fast_path_exclusions.push(parse_fast_path_name(&next(&mut i, a)?)?),
             "--reproducible" => {
                 out.reproducible = true;
                 out.fast_paths_enabled = false;
@@ -467,9 +469,8 @@ pub fn parse_cli_options(raw_args: &[String]) -> ProductResult<CliOptions> {
             "--raw-output" => out.raw_output = true,
             "--print-token-ids" => out.print_token_ids = true,
             "--log-colours" => out.log_colours = Some(parse_toggle_bool(&next(&mut i, a)?, a)?),
-            "--tuning-profile" => {
-                let _ = next(&mut i, a)?;
-            }
+            "--tuning-profile" => { let _ = next(&mut i, a)?; }
+            f if try_apply_beacon_flag(&mut out.beacon, f, &mut i, &pa.arguments)? => {}
             other => {
                 return Err(ProductError::InvalidArgument(format!(
                     "unknown CLI option '{other}'"

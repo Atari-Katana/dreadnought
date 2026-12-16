@@ -41,7 +41,9 @@ impl LaneState {
 
     pub fn truncate_len(&mut self, new_len: usize) {
         match &mut self.target {
-            TargetState::Qwen3_5(s) => s.past_len = new_len,
+            TargetState::Qwen3_5(s) => {
+                s.past_len = new_len;
+            }
             TargetState::Qwen4(s) => {
                 s.past_len = new_len;
                 s.token_history.truncate(new_len);
@@ -68,6 +70,9 @@ impl LaneState {
         match &mut self.target {
             TargetState::Qwen3_5(s) => {
                 s.past_len = 0;
+                s.rope_pos_offset = 0;
+                s.beacon_kv_len = 0;
+                s.decode_graph.disabled = false;
                 for g in &mut s.gdn_layers {
                     g.reset_async(stream)?;
                 }

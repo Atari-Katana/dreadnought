@@ -99,6 +99,8 @@ impl Qwen3_5Model {
             gdn_layers,
             scratch: ForwardScratch::new(ctx)?,
             past_len: 0,
+            rope_pos_offset: 0,
+            beacon_kv_len: 0,
         })
     }
 
@@ -256,6 +258,7 @@ impl Qwen3_5Model {
         if t == 1
             && positions_3d.is_none()
             && !state.decode_graph.disabled
+            && state.rope_pos_offset == 0
             && can_use_decode_graph(&self.config.text, &self.weights)
         {
             return self.run_t1_graphed_to_logits(ctx, stream, state, tokens[0], apply_ablate);
@@ -294,6 +297,7 @@ impl Qwen3_5Model {
         let t = tokens.len();
         let cfg = &self.config.text;
         let (h, v) = (cfg.hidden_size as usize, cfg.vocab_size as usize);
+        let log_pos = state.logical_pos();
         let sc = &mut state.scratch;
         sc.ensure_forward_with_logits(ctx, stream, t, logits_rows, h, v)?;
         gather_embeddings_bf16_async(
@@ -315,10 +319,10 @@ impl Qwen3_5Model {
                 &mut sc.pinned_pos1,
                 ctx,
                 stream,
-                &[state.past_len as i32],
+                &[log_pos as i32],
             )?;
         } else {
-            let pos_vec: Vec<i32> = (state.past_len as i32..(state.past_len + t) as i32).collect();
+            let pos_vec: Vec<i32> = (log_pos as i32..(log_pos + t) as i32).collect();
             ForwardScratch::upload_i32_async(
                 &mut sc.pos1_i32,
                 &mut sc.pinned_pos1,

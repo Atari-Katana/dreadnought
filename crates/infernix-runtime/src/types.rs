@@ -231,6 +231,27 @@ pub enum FinishReason {
     Error,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeaconPolicy {
+    pub adapter_path: Option<PathBuf>,
+    pub interval: usize,
+    pub ratio: usize,
+    pub kv_sink_tokens: usize,
+    pub kv_window_tokens: usize,
+}
+
+impl Default for BeaconPolicy {
+    fn default() -> Self {
+        Self {
+            adapter_path: None,
+            interval: 1024,
+            ratio: 0,
+            kv_sink_tokens: 0,
+            kv_window_tokens: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
     pub artifact_path: PathBuf,
@@ -255,6 +276,7 @@ pub struct EngineOptions {
     pub ablate: Option<PathBuf>,
     pub apply_ablate_default: bool,
     pub vision: VisionOffload,
+    pub beacon: BeaconPolicy,
 }
 
 impl Default for EngineOptions {
@@ -295,6 +317,7 @@ impl Default for EngineOptions {
             ablate: None,
             apply_ablate_default: false,
             vision: VisionOffload::Auto,
+            beacon: BeaconPolicy::default(),
         }
     }
 }
@@ -311,6 +334,9 @@ pub struct GenerationRequest {
     pub tokenizer: Option<Arc<Tokenizer>>,
     pub compiled_grammar: Option<Arc<CompiledGrammar>>,
     pub reasoning_ban: ReasoningBan,
+    pub beacon_ratio: Option<usize>,
+    pub kv_sink_tokens: Option<usize>,
+    pub kv_window_tokens: Option<usize>,
 }
 
 impl GenerationRequest {
@@ -326,6 +352,9 @@ impl GenerationRequest {
             tokenizer: None,
             compiled_grammar: None,
             reasoning_ban: ReasoningBan::inactive(),
+            beacon_ratio: None,
+            kv_sink_tokens: None,
+            kv_window_tokens: None,
         }
     }
 }
@@ -373,6 +402,8 @@ pub struct RuntimeStats {
     pub cached_prompt_tokens_reused: u64,
     pub spec_proposed_tokens: u64,
     pub spec_accepted_tokens: u64,
+    pub beacon_compressed_tokens: u64,
+    pub kv_evictions: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

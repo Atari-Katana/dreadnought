@@ -6,7 +6,11 @@ use infernix_core::kv_format::KvCacheStorage;
 use infernix_core::tuning::active_tuning;
 use infernix_models::load_options::EnginePurpose;
 use infernix_runtime::fast_paths::FastPath;
-use infernix_runtime::types::{EngineOptions, KvCapacityPolicy, LogitsDtype, SpeculativeOptions};
+use infernix_runtime::types::{
+    BeaconPolicy, EngineOptions, KvCapacityPolicy, LogitsDtype, SpeculativeOptions,
+};
+
+use crate::beacon_options::{BEACON_SCHEMA, BEACON_USAGE_LINE, try_apply_beacon_flag};
 
 use crate::config_file::{ConfigOption, ConfigProgram, read_program_arguments};
 use crate::error::{ProductError, ProductResult};
@@ -46,6 +50,7 @@ pub struct ServeOptions {
     pub lora_path: Option<PathBuf>,
     pub ablate_sidecar_path: Option<PathBuf>,
     pub dynamic_ablation: bool,
+    pub beacon: BeaconPolicy,
     pub fast_paths_enabled: bool,
     pub fast_paths: Vec<FastPath>,
     pub fast_path_exclusions: Vec<FastPath>,
@@ -99,6 +104,7 @@ impl Default for ServeOptions {
             lora_path: None,
             ablate_sidecar_path: None,
             dynamic_ablation: false,
+            beacon: BeaconPolicy::default(),
             fast_paths_enabled: true,
             fast_paths,
             fast_path_exclusions: Vec::new(),
@@ -155,6 +161,7 @@ impl ServeOptions {
             ablate: self.ablate_sidecar_path.clone(),
             prefix_cache_file: self.prefix_cache_file.clone(),
             apply_ablate_default: self.ablate_sidecar_path.is_some() && !self.dynamic_ablation,
+            beacon: self.beacon.clone(),
             ..EngineOptions::default()
         }
     }
@@ -324,7 +331,7 @@ const SERVE_SCHEMA: &[ConfigOption] = &[
 ];
 
 pub fn find_serve_option(name: &str) -> Option<&'static ConfigOption> {
-    SERVE_SCHEMA.iter().find(|o| o.name == name)
+    SERVE_SCHEMA.iter().chain(BEACON_SCHEMA.iter()).find(|o| o.name == name)
 }
 
 pub fn parse_serve_options(raw_args: &[String]) -> ProductResult<ServeOptions> {
@@ -448,9 +455,8 @@ pub fn parse_serve_options(raw_args: &[String]) -> ProductResult<ServeOptions> {
             "--response-store-max-bytes" => {
                 out.response_store_max_bytes = parse_u32_pos(&next(&mut i, a)?, a)? as usize;
             }
-            "--tuning-profile" => {
-                let _ = next(&mut i, a)?;
-            }
+            "--tuning-profile" => { let _ = next(&mut i, a)?; }
+            f if try_apply_beacon_flag(&mut out.beacon, f, &mut i, &pa.arguments)? => {}
             other => {
                 return Err(ProductError::InvalidArgument(format!(
                     "unknown serve option '{other}'"
@@ -484,6 +490,7 @@ pub fn serve_usage_text(argv0: &str) -> String {
          --prefill-chunk N, --device N, --spec NAME|auto, --draft-tokens N|auto,\n\
          --ngram-draft-tokens N, --lora DIR, --ablate FILE, --dynamic-ablation on|off,\n\
          --fast-path NAME, --no-fast-path NAME, --reproducible, --prefix-reuse on|off,\n\
+         {BEACON_USAGE_LINE},\n\
          --prefix-cache-file FILE, --request-log-jsonl FILE, --help",
         crate::default_model::DEFAULT_MODEL_FILENAME,
         crate::default_model::DEFAULT_MODEL_ENV,

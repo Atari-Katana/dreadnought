@@ -3,6 +3,7 @@
 //! ablation sidecar reader.
 
 pub mod ablate_sidecar;
+pub mod beacon_sidecar;
 pub mod codec_decode;
 pub mod codec_decode_experts;
 pub mod error;

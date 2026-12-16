@@ -196,6 +196,9 @@ fn run_batch(
             tokenizer: None,
             compiled_grammar: None,
             reasoning_ban: ReasoningBan::inactive(),
+            beacon_ratio: None,
+            kv_sink_tokens: None,
+            kv_window_tokens: None,
         };
         let t_sub = Instant::now();
         let handle = engine.submit(req, Some(cb)).map_err(|e| e.to_string())?;

@@ -178,6 +178,9 @@ pub fn cmd_digest(artifact: &Path, prompt: &str, max_new: u32, device: i32) -> R
         tokenizer: None,
         compiled_grammar: None,
         reasoning_ban: ReasoningBan::inactive(),
+        beacon_ratio: None,
+        kv_sink_tokens: None,
+        kv_window_tokens: None,
     };
     let res = engine.generate(req).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();

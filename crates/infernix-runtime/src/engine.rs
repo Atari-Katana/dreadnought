@@ -258,6 +258,11 @@ impl Engine {
             speculative: opts.speculative.backend,
             proposal_head: opts.speculative.proposal_head,
             draft_model: opts.speculative.draft_model.clone(),
+            beacon_adapter: opts.beacon.adapter_path.clone(),
+            beacon_interval: opts.beacon.interval,
+            beacon_ratio: opts.beacon.ratio,
+            kv_sink_tokens: opts.beacon.kv_sink_tokens,
+            kv_window_tokens: opts.beacon.kv_window_tokens,
             ..LoadOptions::default()
         };
         let shared = Arc::new(WorkerShared {

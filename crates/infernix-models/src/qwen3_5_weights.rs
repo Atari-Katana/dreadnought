@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use infernix_artifact::ablate_sidecar::AblateSidecar;
+use infernix_artifact::beacon_sidecar::BeaconSidecar;
 use infernix_artifact::peft_lora::PeftLoraAdapter;
 use infernix_artifact::reader::ArtifactReader;
 use infernix_artifact::schema::Directory;
@@ -11,6 +12,7 @@ use infernix_core::host_system::query_vram_budget;
 use infernix_core::weight::QType;
 
 use crate::ablate::{AblateLayerCut, upload_ablate_cuts};
+use crate::beacon_weights::BeaconAdapterWeights;
 use crate::error::ModelResult;
 use crate::forward_scratch::ForwardScratch;
 use crate::gdn_layer::{GdnLayerState, GdnWeights};
@@ -31,11 +33,21 @@ pub struct Qwen3_5State {
     pub gdn_layers: Vec<GdnLayerState>,
     pub scratch: ForwardScratch,
     pub past_len: usize,
+    pub rope_pos_offset: usize,
+    pub beacon_kv_len: usize,
 }
 
 impl Qwen3_5State {
+    /// Logical RoPE sequence position (`physical KV length + evicted/compressed offset`).
+    #[must_use]
+    pub const fn logical_pos(&self) -> usize {
+        self.past_len + self.rope_pos_offset
+    }
+
     pub fn reset(&mut self) -> ModelResult<()> {
         self.past_len = 0;
+        self.rope_pos_offset = 0;
+        self.beacon_kv_len = 0;
         for kv in &mut self.kv_layers {
             kv.reset()?;
         }
@@ -86,6 +98,7 @@ pub struct Qwen3_5Weights {
     pub output_head: DeviceWeight,
     pub final_norm: DeviceWeight,
     pub layers: Vec<BlockWeights>,
+    pub beacon_adapter: Option<BeaconAdapterWeights>,
 }
 
 /// Binds all Qwen3.5 text parameters against an uploaded [`ArtifactWeightStore`].
@@ -255,6 +268,7 @@ pub fn bind_qwen3_5_weights(
         output_head,
         final_norm,
         layers,
+        beacon_adapter: None,
     })
 }
 
@@ -284,7 +298,15 @@ pub fn load_qwen3_5_bundle_from_reader(
     } else {
         Vec::new()
     };
-    let weights = bind_qwen3_5_weights(&store, dir, &config.text, cuts)?;
+    let mut weights = bind_qwen3_5_weights(&store, dir, &config.text, cuts)?;
+    if let Some(beacon_path) = &opts.beacon_adapter {
+        let sidecar = BeaconSidecar::load(beacon_path)?;
+        weights.beacon_adapter = Some(BeaconAdapterWeights::from_sidecar(
+            ctx,
+            &sidecar,
+            &config.text,
+        )?);
+    }
     Ok((config, store, weights))
 }
 

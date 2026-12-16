@@ -185,7 +185,7 @@ pub async fn handle_chat_completions(
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| ApiError::invalid_request("'max_tokens' must fit in u32"))?,
     };
-    let req = GenerationRequest {
+    let mut req = GenerationRequest {
         prompt_tokens,
         max_tokens,
         sampling: build_sampling_from_body(&body, &ctx.options, compiled_grammar.is_some())?,
@@ -197,6 +197,7 @@ pub async fn handle_chat_completions(
         compiled_grammar,
         ..GenerationRequest::greedy(Vec::new(), 0)
     };
+    crate::beacon_params::apply_beacon_overrides(&body, &ctx.options, &mut req)?;
 
     if !stream_flag {
         let eng = Arc::clone(&ctx.engine);

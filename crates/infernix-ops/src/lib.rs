@@ -2,6 +2,7 @@
 
 pub mod adapters;
 pub mod attention_kv;
+pub mod beacon_attn;
 pub mod elementwise;
 pub mod error;
 pub mod ggml;
