@@ -1,30 +1,30 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/infernix-core",
-    "crates/infernix-artifact",
-    "crates/infernix-ops",
-    "crates/infernix-text",
-    "crates/infernix-media",
-    "crates/infernix-models",
-    "crates/infernix-runtime",
-    "crates/infernix-product",
-    "crates/infernix-serving",
-    "crates/infernix-launcher-core",
-    "crates/infernix-autotune",
-    "apps/infernix",
-    "apps/infernix-serve",
-    "apps/infernix-launcher",
-    "apps/infernix-perplexity",
-    "apps/infernix-certify",
-    "apps/infernix-tools",
+    "crates/infer-core",
+    "crates/infer-artifact",
+    "crates/infer-ops",
+    "crates/infer-text",
+    "crates/infer-media",
+    "crates/infer-models",
+    "crates/infer-runtime",
+    "crates/infer-product",
+    "crates/infer-serving",
+    "crates/infer-launcher-core",
+    "crates/infer-autotune",
+    "apps/infer",
+    "apps/infer-serve",
+    "apps/infer-launcher",
+    "apps/infer-perplexity",
+    "apps/infer-certify",
+    "apps/infer-tools",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-authors = ["Infernix Rust Contributors"]
+authors = ["Infer Rust Contributors"]
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -33,17 +33,17 @@ unsafe_op_in_unsafe_fn = "deny"
 all = "warn"
 
 [workspace.dependencies]
-infernix-core = { path = "crates/infernix-core" }
-infernix-artifact = { path = "crates/infernix-artifact" }
-infernix-ops = { path = "crates/infernix-ops" }
-infernix-text = { path = "crates/infernix-text" }
-infernix-media = { path = "crates/infernix-media" }
-infernix-models = { path = "crates/infernix-models" }
-infernix-runtime = { path = "crates/infernix-runtime" }
-infernix-product = { path = "crates/infernix-product" }
-infernix-serving = { path = "crates/infernix-serving" }
-infernix-launcher-core = { path = "crates/infernix-launcher-core" }
-infernix-autotune = { path = "crates/infernix-autotune" }
+infer-core = { path = "crates/infer-core" }
+infer-artifact = { path = "crates/infer-artifact" }
+infer-ops = { path = "crates/infer-ops" }
+infer-text = { path = "crates/infer-text" }
+infer-media = { path = "crates/infer-media" }
+infer-models = { path = "crates/infer-models" }
+infer-runtime = { path = "crates/infer-runtime" }
+infer-product = { path = "crates/infer-product" }
+infer-serving = { path = "crates/infer-serving" }
+infer-launcher-core = { path = "crates/infer-launcher-core" }
+infer-autotune = { path = "crates/infer-autotune" }
 
 axum = "0.8"
 base64 = "0.22"

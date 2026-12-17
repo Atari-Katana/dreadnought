@@ -1,6 +1,6 @@
 # Optimization Journal
 
-Authoritative engineering log for the 10-cycle optimization campaign on `dreadnought` / `infernix`.
+Authoritative engineering log for the 10-cycle optimization campaign on `dreadnought` / `infer`.
 
 ---
 
@@ -9,8 +9,8 @@ Authoritative engineering log for the 10-cycle optimization campaign on `dreadno
 - **Starting Revision:** `ed50abb` + verified workspace working tree (`158` modified/new files on `main`)
 
 ### Investigation
-- Inspected GPU kernel suite (`crates/infernix-ops/kernels/*`), quantized/BF16 dispatchers (`linear.rs`, `linear_tc.rs`), Qwen3.5 forward/graph paths (`qwen3_5_forward.rs`, `qwen3_5_graph.rs`), CPU quantizer (`quantize.rs`), and text/serving/runtime hot paths.
-- Added reproducible GPU kernel benchmark subcommand `infernix-tools bench-kernels` ([`bench_kernels_cmd.rs`](../../apps/infernix-tools/src/bench_kernels_cmd.rs)) covering real `Qwen3.6-27B` dimensions (`5120x17408`, `5120x5120`, `dk=128 h=48`, `Fp8E4M3Row256 past=512`, `V=248320`).
+- Inspected GPU kernel suite (`crates/infer-ops/kernels/*`), quantized/BF16 dispatchers (`linear.rs`, `linear_tc.rs`), Qwen3.5 forward/graph paths (`qwen3_5_forward.rs`, `qwen3_5_graph.rs`), CPU quantizer (`quantize.rs`), and text/serving/runtime hot paths.
+- Added reproducible GPU kernel benchmark subcommand `infer-tools bench-kernels` ([`bench_kernels_cmd.rs`](../../apps/infer-tools/src/bench_kernels_cmd.rs)) covering real `Qwen3.6-27B` dimensions (`5120x17408`, `5120x5120`, `dk=128 h=48`, `Fp8E4M3Row256 past=512`, `V=248320`).
 - Executed baseline E2E (`128p`, `512p`), GPU kernel microbenchmarks (3 reps), and CPU subsystem benchmarks.
 
 ### Key Baseline Bottlenecks Discovered
@@ -22,7 +22,7 @@ Authoritative engineering log for the 10-cycle optimization campaign on `dreadno
 
 ### Environment Constraint & Baseline Correctness Fix Noted
 - `BM-000-E2E-512` hit `CUDA_ERROR_OUT_OF_MEMORY` during `load` because desktop compositor processes (`cosmic-files`, `cosmic-term`, etc.) held `1,569 MiB` VRAM leaving `14,333 MiB` free for a `16.4 GiB` artifact (`~14.1 GiB` GPU text weights + KV `cap=640`). Primary E2E tracking uses `128p` (`iters=3`, reliable inside desktop VRAM), supplemented by `bench-kernels` measuring `T=128` prefill and `past=512` FP8 Split-K attention directly.
-- During Cycle 0 `audit_repo.py --full` validation, `ops_kv_quant::gpu_kv_quant_all_8_profiles_append_and_paged_attention_vs_f64_oracle` failed intermittently (`Fp8E4M3Row256` `0.0658 > 0.06`, `Int8Group64` `0.0662..0.0763 > 0.025`), and `compute-sanitizer --tool racecheck` reported `16` shared-memory hazards in `paged_softmax_attention_quant_kernel`. Root cause: `DeviceBuffer::memset_zero` and `DeviceBuffer::copy_from_host` ([`memory.rs`](../../crates/infernix-core/src/cuda/memory.rs)) used stream-0 calls (`cuMemsetD8_v2`, `cuMemcpyHtoD_v2`) without `cuStreamSynchronize(0)` against `CU_STREAM_NON_BLOCKING` streams (`CudaStream::new`), and `kv_quant_decode_{k,v}_row` ([`kv_cache_quant.cu`](../../crates/infernix-ops/kernels/kv_cache_quant.cu)) lacked a trailing `__syncwarp()` after reading `bf16p_warp_smem`. Fixed both; `5/5` consecutive `ops_kv_quant` runs passed and `racecheck` reported `0 errors, 0 warnings`.
+- During Cycle 0 `audit_repo.py --full` validation, `ops_kv_quant::gpu_kv_quant_all_8_profiles_append_and_paged_attention_vs_f64_oracle` failed intermittently (`Fp8E4M3Row256` `0.0658 > 0.06`, `Int8Group64` `0.0662..0.0763 > 0.025`), and `compute-sanitizer --tool racecheck` reported `16` shared-memory hazards in `paged_softmax_attention_quant_kernel`. Root cause: `DeviceBuffer::memset_zero` and `DeviceBuffer::copy_from_host` ([`memory.rs`](../../crates/infer-core/src/cuda/memory.rs)) used stream-0 calls (`cuMemsetD8_v2`, `cuMemcpyHtoD_v2`) without `cuStreamSynchronize(0)` against `CU_STREAM_NON_BLOCKING` streams (`CudaStream::new`), and `kv_quant_decode_{k,v}_row` ([`kv_cache_quant.cu`](../../crates/infer-ops/kernels/kv_cache_quant.cu)) lacked a trailing `__syncwarp()` after reading `bf16p_warp_smem`. Fixed both; `5/5` consecutive `ops_kv_quant` runs passed and `racecheck` reported `0 errors, 0 warnings`.
 
 ---
 
@@ -35,8 +35,8 @@ Authoritative engineering log for the 10-cycle optimization campaign on `dreadno
 - Chose inline PTX `cvt.rn.bf16x2.f32 %0, %2, %1;` and dual accumulator chains (`s0`/`s1`, `acc0`/`acc1`) so adjacent independent FMAs issue in consecutive cycles. Kept scalar `e2m1_2x_f32` decode because it preserves bit-exact parity across all oracle tolerances.
 
 ### Implementation
-- [`crates/infernix-ops/kernels/device_math.cuh`](../../crates/infernix-ops/kernels/device_math.cuh): replaced `f32x2_to_bf16x2` body with single-instruction `cvt.rn.bf16x2.f32`.
-- [`crates/infernix-ops/kernels/quant_dot.cuh`](../../crates/infernix-ops/kernels/quant_dot.cuh): split `dot_e2m1_u32_bf16x4`, `dot_e4m3_u32_bf16x2`, and `dot_bf16_vec4_warp` into dual accumulators (`s0 + s1` / `acc0 + acc1`).
+- [`crates/infer-ops/kernels/device_math.cuh`](../../crates/infer-ops/kernels/device_math.cuh): replaced `f32x2_to_bf16x2` body with single-instruction `cvt.rn.bf16x2.f32`.
+- [`crates/infer-ops/kernels/quant_dot.cuh`](../../crates/infer-ops/kernels/quant_dot.cuh): split `dot_e2m1_u32_bf16x4`, `dot_e4m3_u32_bf16x2`, and `dot_bf16_vec4_warp` into dual accumulators (`s0 + s1` / `acc0 + acc1`).
 
 ### Validation & Benchmark Results
 - **Tests:** `ops_adapters_and_mix` (1/1), `ops_elementwise_norm_rope` (2/2), `ops_linear_quantized` (2/2), `ops_linear_tc_and_fused` (2/2) all passed (`exit 0`).
@@ -69,7 +69,7 @@ Authoritative engineering log for the 10-cycle optimization campaign on `dreadno
 
 ### Investigation & Engineering Decisions
 - Examined NVFP4 decode paths (`quant_dot.cuh` and `linear_fused.cu`): `linear_add` launched 1 warp per output row via `fused_dot_warp`, whereas `linear_nvfp4_block_scale_2row_kernel` handles 2 rows per warp sharing activation loads (`x_row`) and 32B scale cache sectors across adjacent rows `n0, n1`.
-- Extracted `linear_add`, `linear_pair`, and `linear_swiglu` into [`linear_fused.rs`](../../crates/infernix-ops/src/linear_fused.rs), split NVFP4 dot helpers into [`quant_dot_nvfp4.cuh`](../../crates/infernix-ops/kernels/quant_dot_nvfp4.cuh), and added `linear_add_nvfp4_2row_kernel` in [`linear_fused.cu`](../../crates/infernix-ops/kernels/linear_fused.cu).
+- Extracted `linear_add`, `linear_pair`, and `linear_swiglu` into [`linear_fused.rs`](../../crates/infer-ops/src/linear_fused.rs), split NVFP4 dot helpers into [`quant_dot_nvfp4.cuh`](../../crates/infer-ops/kernels/quant_dot_nvfp4.cuh), and added `linear_add_nvfp4_2row_kernel` in [`linear_fused.cu`](../../crates/infer-ops/kernels/linear_fused.cu).
 - **Failed Hypothesis #1 (`BM-003-ATTEMPT-1` — reverted):** Tested switching `dot_nvfp4_block_warp` and `dot_nvfp4_block_pair_warp` to a 64-element (`k_cols & 63 == 0`) loop reading `u32` 4B scales and `ld.global.nc.v4.u32` (`ldg_qvec128`). Benchmark regressed (`nvfp4_gemv` `0.1611 ms` vs `0.1468 ms` in C2; `nvfp4_add` `0.1556 ms` vs `0.1371 ms` in C2) because `cw[kt * 2]` strided warp loads across 32B sectors (instead of contiguous `cw[gp]`), `tiles_k = 80` / `272` leaves a 50% idle warp tail on the final iteration (`mod 32 = 16`), and `ld.global.nc` bypassed L1 texture caching for shared `x`/scale data.
 - **Failed Hypothesis #2 (`BM-003-ATTEMPT-2` — reverted):** Switched back to the contiguous 32-element `cw[gp]` loop and tested an even-lane `u32` scale load + `__shfl_sync` broadcast in a uniform `gp_base` loop. Benchmark regressed (`nvfp4_gemv` `0.1549 ms` vs `0.1468 ms`; `nvfp4_add` `0.1449 ms` vs `0.1371 ms`) due to per-iteration warp synchronization (`__shfl_sync`) stalling instruction issue, whereas adjacent even/odd lanes' `u16` loads already coalesce inside the same 32B L1 cache line.
 - **Selected Resolution (`BM-003-GPU-KERNELS`):** Restored the un-synchronized contiguous 32-element `u16` scale + L1/L2-cached `QVec128` path in `quant_dot_nvfp4.cuh` while retaining `linear_add_nvfp4_2row_kernel` and the clean `quant_dot_nvfp4.cuh` / `linear_fused.rs` separation.
@@ -122,7 +122,7 @@ Authoritative engineering log for the 10-cycle optimization campaign on `dreadno
 
 ### Investigation & Engineering Decisions
 - `sample_logits_f32_kernel` (`sampling.cu`) was our single slowest kernel per call (`5.19 ms` uncontended, `14.77 ms` @ 82% SM contention for `V=248,320`), running 32 scalar global passes for `top_k`, 1 pass for `top_p` normalization, 32 scalar global passes recalculating `expf(...)` 7.9M times for `top_p` cutoff, 1 global pass for Gumbel-max, plus 1 trailing global pass for `out_logprob`.
-- Split device helpers into [`sampling_helpers.cuh`](../../crates/infernix-ops/kernels/sampling_helpers.cuh) (`417L`) concatenated before [`sampling.cu`](../../crates/infernix-ops/kernels/sampling.cu) (`407L`) in [`moe_sampling.rs`](../../crates/infernix-ops/src/moe_sampling.rs), keeping both files `< 420L`:
+- Split device helpers into [`sampling_helpers.cuh`](../../crates/infer-ops/kernels/sampling_helpers.cuh) (`417L`) concatenated before [`sampling.cu`](../../crates/infer-ops/kernels/sampling.cu) (`407L`) in [`moe_sampling.rs`](../../crates/infer-ops/src/moe_sampling.rs), keeping both files `< 420L`:
   1. Fused `out_logprob` `expf(l - max_logit)` accumulation into Pass 2 (`SVec4`), eliminating the trailing global `logsumexp` pass.
   2. Computed a 256-bin shared-memory histogram (`s_hist[256]`) in Pass 2 (with optional `SVec4` refinement Pass 2b when `est_n > 2048`) to isolate the `top_k` cutoff band before compaction.
   3. Compacted candidates `>= lo` into shared memory (`s_cand_l[2048]`, `s_cand_i[2048]`, `s_cand_w[2048]` = `25 KiB <= 48 KiB`), running `SAMPLE_TOPK_ITERS`, single-pass `expf`, `SAMPLE_TOPP_ITERS`, and SplitMix64 Gumbel-max 100% in shared memory (`sample_compacted_smem`).
@@ -142,7 +142,7 @@ Authoritative engineering log for the 10-cycle optimization campaign on `dreadno
 
 ### Investigation & Engineering Decisions
 - `kv_quant_decode_k_row` and `kv_quant_decode_v_row` (`kv_cache_quant.cu`) issued 8 separate 1-byte `u8` global loads (`kc[lane + 32 * r]`) for `K` and 8 for `V` per KV token slot to match the `{lane + 32 * r}` register layout produced by `normalized_hadamard_d256_inplace`.
-- Designed [`kv_cache_fast.cuh`](../../crates/infernix-ops/kernels/kv_cache_fast.cuh) (`210L`), concatenated cleanly in [`kv_quant.rs`](../../crates/infernix-ops/src/kv_quant.rs):
+- Designed [`kv_cache_fast.cuh`](../../crates/infer-ops/kernels/kv_cache_fast.cuh) (`210L`), concatenated cleanly in [`kv_quant.rs`](../../crates/infer-ops/src/kv_quant.rs):
   1. Permutes `q_reg` and `out_reg` ONCE before/after the page loop purely in registers via `__shfl_sync` (`kv_perm_strided_to_contig` / `kv_perm_contig_to_strided`), avoiding shared memory completely inside `Fp8E4M3Row256` (`storage == 2u`) and `Int8Group64` (`storage == 1u`).
   2. Inside the KV slot loop (`paged_quant_attend_range_fp8` and `paged_quant_attend_range_int8`), loads two coalesced `u32` words (`kc4[lane]`, `kc4[32 + lane]`) for `K` and two for `V` (**4x fewer load instructions**) and accumulates with dual `fmaf` chains (`qk0`, `qk1`).
 - Used `const volatile float*` on `bf16p_warp_smem` reads + `__syncwarp(0xffffffffu)` in `storage == 7u` (`Bf16Packed`) and verified `compute-sanitizer --tool racecheck`: **`0 errors`** (re-verified `ops_kv_quant` `2/2`, noting `32` pre-existing WAR warnings emitted by `racecheck` across `bar.warp.sync` in `storage == 7u` `Bf16Packed`, zero hazards in the new zero-smem `fp8`/`int8` paths).
@@ -160,13 +160,13 @@ Authoritative engineering log for the 10-cycle optimization campaign on `dreadno
 
 ### Investigation & Engineering Decisions
 - `quantize.rs` (`quantize_fp8_row`, `quantize_nvfp4`) and `tune_tools_quantize` (`tuner_tools_scripts.rs`) promoted every `f32` weight to `f64`, divided by `scale`, and executed a binary search (`partition_point`) over a 127-element `f64` E4M3FN table per element (`1028.76 us` MT / `8497.68 us` 1T). `quantize_nvfp4` also performed element-by-element `f64` branching for E2M1 nibble packing.
-- Implemented two shared bit-exact encoders in [`crates/infernix-core/src/dtype.rs`](../../crates/infernix-core/src/dtype.rs) (`188L`) with an exhaustive oracle unit test verifying 20,000+ values + all 127 E4M3FN magnitudes + subnormals/midpoints/NaN:
+- Implemented two shared bit-exact encoders in [`crates/infer-core/src/dtype.rs`](../../crates/infer-core/src/dtype.rs) (`188L`) with an exhaustive oracle unit test verifying 20,000+ values + all 127 E4M3FN magnitudes + subnormals/midpoints/NaN:
   1. `f32_abs_to_e4m3fn_u8` / `f32_to_e4m3fn_u8`: direct IEEE-754 exponent re-bias (`exp32 - 120`), 3-bit mantissa truncation + tie-down rounding (`rem > 0x0008_0000`), exact `f32 * 512.0` subnormal path (`< 2^-6`), and `>= 448.0 -> 0x7e` clamp.
   2. `f32_to_e2m1_nibble`: branchless 7-threshold `f32` population sum + direct byte-pair packing (`lo | (hi << 4)`).
-- Precomputed `inv_scale = 1.0_f32 / scale` outside inner loops in both [`apps/infernix-tools/src/quantize.rs`](../../apps/infernix-tools/src/quantize.rs) (`421L`, removing `64L` of dead table/scan helpers) and [`crates/infernix-autotune/src/tuner_tools_scripts.rs`](../../crates/infernix-autotune/src/tuner_tools_scripts.rs).
+- Precomputed `inv_scale = 1.0_f32 / scale` outside inner loops in both [`apps/infer-tools/src/quantize.rs`](../../apps/infer-tools/src/quantize.rs) (`421L`, removing `64L` of dead table/scan helpers) and [`crates/infer-autotune/src/tuner_tools_scripts.rs`](../../crates/infer-autotune/src/tuner_tools_scripts.rs).
 
 ### Validation & Benchmark Results
-- **Tests:** `audit_repo.py` clean, `infernix-core` unit + integration tests passed (`fast_e4m3fn_and_e2m1_encoders_match_table_oracle` ok), `hf_convert_variants` (3/3), `hf_packing_and_uses` (1/1), `tools_e2e` (3/3), and `autotune_gpu_e2e` (2/2) all passed.
+- **Tests:** `audit_repo.py` clean, `infer-core` unit + integration tests passed (`fast_e4m3fn_and_e2m1_encoders_match_table_oracle` ok), `hf_convert_variants` (3/3), `hf_packing_and_uses` (1/1), `tools_e2e` (3/3), and `autotune_gpu_e2e` (2/2) all passed.
 - **Benchmarks (`BM-008-CPU-TOOLS`, 3 reps):** `tools.quantize` single-thread improved **`8497.68 -> 2168.59 us` (`3.92x` faster, -74.5%)**, and multi-threaded improved **`1028.76 -> 436.64 us` (min `413.27 us`, `2.36x` faster, -57.6%)**.
 - **Disposition:** Retained `OPT-08`. Advance to Cycle 9 (`OPT-09`: CPU serving, runtime & text hot paths).
 
@@ -178,11 +178,11 @@ Authoritative engineering log for the 10-cycle optimization campaign on `dreadno
 
 ### Investigation & Engineering Decisions
 - Baseline CPU profiling (`BM-000-CPU-SUBSYSTEMS`) identified `serving.tools` (`1760.82 us`), `serving.citations` (`14.15 us`), `runtime.prefix_cache` (`104.89 us`), and `text.tokenizer` (`55.19 us`) as the remaining CPU bottlenecks in serving request preparation.
-- Extracted and re-architected deferred tool BM25 scoring into [`crates/infernix-serving/src/tool_search_bm25.rs`](../../crates/infernix-serving/src/tool_search_bm25.rs) (`~250L`), replacing per-tool `String` lowercasing and `Vec` tokenization allocations with a single-pass streaming ASCII lowercase scanner and dense query-term TF accumulation, while cleaning [`tool_search.rs`](../../crates/infernix-serving/src/tool_search.rs), [`tool_calls.rs`](../../crates/infernix-serving/src/tool_calls.rs), and [`lib.rs`](../../crates/infernix-serving/src/lib.rs).
-- Eliminated redundant temporary allocations and lowercasing passes in [`citations.rs`](../../crates/infernix-serving/src/citations.rs), [`prefix_index.rs`](../../crates/infernix-runtime/src/prefix_index.rs), and [`tokenizer.rs`](../../crates/infernix-text/src/tokenizer.rs) (reusing BPE merge scratch buffer across pre-tokenized pieces).
+- Extracted and re-architected deferred tool BM25 scoring into [`crates/infer-serving/src/tool_search_bm25.rs`](../../crates/infer-serving/src/tool_search_bm25.rs) (`~250L`), replacing per-tool `String` lowercasing and `Vec` tokenization allocations with a single-pass streaming ASCII lowercase scanner and dense query-term TF accumulation, while cleaning [`tool_search.rs`](../../crates/infer-serving/src/tool_search.rs), [`tool_calls.rs`](../../crates/infer-serving/src/tool_calls.rs), and [`lib.rs`](../../crates/infer-serving/src/lib.rs).
+- Eliminated redundant temporary allocations and lowercasing passes in [`citations.rs`](../../crates/infer-serving/src/citations.rs), [`prefix_index.rs`](../../crates/infer-runtime/src/prefix_index.rs), and [`tokenizer.rs`](../../crates/infer-text/src/tokenizer.rs) (reusing BPE merge scratch buffer across pre-tokenized pieces).
 
 ### Validation & Benchmark Results
-- **Validation:** `audit_repo.py` clean, `cargo clippy -p infernix-serving -p infernix-runtime -p infernix-text --all-targets -- -D warnings` clean (`0` warnings), `infernix-core` `dtype::tests` (`1/1`), `tokenizer_and_jinja` (`6/6`), `grammar_constraints` (`4/4`), `tools_and_citations` (`5/5`), `tools_and_citations_http` (`1/1`), `prefix_and_offload` (`3/3`), and release `infernix-tools` build all passed.
+- **Validation:** `audit_repo.py` clean, `cargo clippy -p infer-serving -p infer-runtime -p infer-text --all-targets -- -D warnings` clean (`0` warnings), `infer-core` `dtype::tests` (`1/1`), `tokenizer_and_jinja` (`6/6`), `grammar_constraints` (`4/4`), `tools_and_citations` (`5/5`), `tools_and_citations_http` (`1/1`), `prefix_and_offload` (`3/3`), and release `infer-tools` build all passed.
 - **Benchmarks (`BM-009-CPU-SUBSYSTEMS`, 3 reps):**
   - `serving.tools`: **`1760.82 -> 382.182 us`** (reps `[381.977, 387.402, 382.182]`, **4.61x speedup, `-78.3%`**).
   - `serving.citations`: **`14.15 -> 11.470 us`** (reps `[11.47, 11.42, 11.61]`, **`+23.4%`**, `-18.9%`).
@@ -199,13 +199,13 @@ Authoritative engineering log for the 10-cycle optimization campaign on `dreadno
 ### Investigation & Cross-Cycle Bottleneck Migration
 - **GPU Environment:** `nvidia-smi` returned to idle uncontended state (`11–16%` util, `14,891 MiB` free VRAM), allowing exact uncontended comparison against Cycle 0 across both microbenchmarks and 27B end-to-end `bench-infer`.
 - **BF16 GEMV/TC Crossover Verification (`5120x5120`):** Measured `M=1: 0.1265 ms`, `M=2: 0.1288 ms`, `M=4: 0.1538 ms`, `M=6: 0.1514 ms`, `M=7: 0.1352 ms`, `M=8: 0.3793 ms`, `M=12: 0.3538 ms`, `M=16: 0.3618 ms`, `M=32: 0.4072 ms`. `linear_bf16_gemv_vec4_kernel` compiles with `#define GEMV_MAX_M 7u` and `tiled_min_m=8` is shared with `Nvfp4` TC dispatch (where per-row GEMV at `M=8` would cost `>1.0 ms`), confirming `tiled_min_m=8, gemv_vec4_max_m=7` should be retained while identifying sub-16 BF16 M-tiling as future work.
-- **Elementwise Scalar Memory Bottleneck:** Inspected [`crates/infernix-ops/kernels/elementwise.cu`](../../crates/infernix-ops/kernels/elementwise.cu) (`226L`): `residual_add_bf16_kernel`, `silu_and_mul_bf16_kernel`, `swiglu_packed_bf16_kernel`, `sigmoid_gate_mul_bf16_kernel`, and `gelu_bf16_kernel` executed 16-bit scalar BF16 global loads/stores (`u16`) and per-element 64-bit integer divisions in `swiglu_packed_bf16_kernel`.
+- **Elementwise Scalar Memory Bottleneck:** Inspected [`crates/infer-ops/kernels/elementwise.cu`](../../crates/infer-ops/kernels/elementwise.cu) (`226L`): `residual_add_bf16_kernel`, `silu_and_mul_bf16_kernel`, `swiglu_packed_bf16_kernel`, `sigmoid_gate_mul_bf16_kernel`, and `gelu_bf16_kernel` executed 16-bit scalar BF16 global loads/stores (`u16`) and per-element 64-bit integer divisions in `swiglu_packed_bf16_kernel`.
 
 ### Implementation & Validation
-- Moved `struct __align__(16) EV128` to top of [`elementwise.cu`](../../crates/infernix-ops/kernels/elementwise.cu) (`340L`), added packed `bf16x2_*` + `ev128_silu_mul` helpers using PTX `f32x2_to_bf16x2`, and implemented `*_vec8_kernel` variants (`8` BF16 elements per thread via 16-byte global transactions) for all 5 elementwise BF16 kernels while keeping scalar fallbacks intact.
-- Refactored [`crates/infernix-ops/src/elementwise.rs`](../../crates/infernix-ops/src/elementwise.rs) (`420L`) with `is_aligned_16` and shared `launch_bf16_binop_1d` helper dispatching `vec8` whenever alignment and `n % 8 == 0` (`n_half % 8 == 0`) hold.
-- Extracted [`apps/infernix-tools/src/bench_kernels_helpers.rs`](../../apps/infernix-tools/src/bench_kernels_helpers.rs) from [`bench_kernels_cmd.rs`](../../apps/infernix-tools/src/bench_kernels_cmd.rs) to keep every file `<= 500L` and benchmark `res_add_128x5120` + `swiglu_128x17408`.
-- **Tests:** `audit_repo.py` clean, `clippy -p infernix-ops -p infernix-tools --all-targets -- -D warnings` clean, `ops_elementwise_norm_rope` (`2/2`), `ops_linear_tiled` (`3/3`), `ops_tuning_variants` (`2/2`), `decode_graph_gpu` (`1/1`), `qwen3_5_gpu` (`1/1`), and release `infernix-tools` build all passed.
+- Moved `struct __align__(16) EV128` to top of [`elementwise.cu`](../../crates/infer-ops/kernels/elementwise.cu) (`340L`), added packed `bf16x2_*` + `ev128_silu_mul` helpers using PTX `f32x2_to_bf16x2`, and implemented `*_vec8_kernel` variants (`8` BF16 elements per thread via 16-byte global transactions) for all 5 elementwise BF16 kernels while keeping scalar fallbacks intact.
+- Refactored [`crates/infer-ops/src/elementwise.rs`](../../crates/infer-ops/src/elementwise.rs) (`420L`) with `is_aligned_16` and shared `launch_bf16_binop_1d` helper dispatching `vec8` whenever alignment and `n % 8 == 0` (`n_half % 8 == 0`) hold.
+- Extracted [`apps/infer-tools/src/bench_kernels_helpers.rs`](../../apps/infer-tools/src/bench_kernels_helpers.rs) from [`bench_kernels_cmd.rs`](../../apps/infer-tools/src/bench_kernels_cmd.rs) to keep every file `<= 500L` and benchmark `res_add_128x5120` + `swiglu_128x17408`.
+- **Tests:** `audit_repo.py` clean, `clippy -p infer-ops -p infer-tools --all-targets -- -D warnings` clean, `ops_elementwise_norm_rope` (`2/2`), `ops_linear_tiled` (`3/3`), `ops_tuning_variants` (`2/2`), `decode_graph_gpu` (`1/1`), `qwen3_5_gpu` (`1/1`), and release `infer-tools` build all passed.
 
 ### Final Benchmark & End-to-End Results
 - **Elementwise (`BM-010-PRE-ELEMENTWISE` -> `BM-010-GPU-KERNELS`):** `res_add_128x5120` **`0.0046 -> 0.0023 ms` (`2.00x`, `1709.04 GB/s`)**; `swiglu_128x17408` **`0.0291 -> 0.0138 ms` (`2.11x`, `-52.6%`, `968.29 GB/s`)**.

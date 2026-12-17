@@ -2,13 +2,13 @@
 
 ## Driver & NVRTC Runtime Design
 
-`crates/infernix-core` dynamically loads the NVIDIA CUDA Driver API (`libcuda.so.1`) and NVRTC compiler (`libnvrtc.so`) via `libloading` without compile-time CUDA SDK linking conflicts:
+`crates/infer-core` dynamically loads the NVIDIA CUDA Driver API (`libcuda.so.1`) and NVRTC compiler (`libnvrtc.so`) via `libloading` without compile-time CUDA SDK linking conflicts:
 
 - **Device Discovery & Contexts** (`src/cuda/device.rs`): enumerates GPUs, inspects compute capability (`cc_major`, `cc_minor`), SM count, warp size, and free/total VRAM (`cuMemGetInfo_v2`).
 - **Streams, Events & Graphs** (`src/cuda/stream.rs`, `graph.rs`): non-blocking streams, timing events (`cuEventElapsedTime`), CUDA graph capture/instantiate/launch (`cuStreamBeginCapture` / `cuGraphLaunch`).
 - **Memory Management** (`src/cuda/memory.rs`, `pool.rs`): RAII `DeviceBuffer`, page-locked `PinnedBuffer`, `GpuArena` bump/reuse pools.
 
-## NVRTC Kernel Suite (`crates/infernix-ops/kernels/`)
+## NVRTC Kernel Suite (`crates/infer-ops/kernels/`)
 
 14 `.cu` kernel files plus 5 headers compiled at runtime against the active GPU architecture (verified on RTX 5060 Ti `sm=12.0` under driver 620.73.04 with both CUDA 12.9 and CUDA 13.4.3 NVRTC):
 
@@ -25,7 +25,7 @@
 - **MoE & Adapters**: `moe.cu`, `adapters.cu` (PEFT LoRA + `ablate-direction-v3` + `tanh_softcap`).
 - **Sampling**: `sampling.cu` (`apply_token_mask_f32`, `argmax_f32`, `sample_logits_f32`).
 
-Additionally, `crates/infernix-models/src/drafter_kernels.rs` embeds `drafter_kernels.cu` compiled through NVRTC `KernelCache` for neural drafter execution (`dflash_conv_op_bf16`, `dflash_selector_step_f32`, `dspark_fill_mask_bf16`, `dspark_gru_in_bf16`, `dspark_gru_state_bf16`, `dspark_logits_f32`, `dspine_refine_step_f32`, `topk_f32`).
+Additionally, `crates/infer-models/src/drafter_kernels.rs` embeds `drafter_kernels.cu` compiled through NVRTC `KernelCache` for neural drafter execution (`dflash_conv_op_bf16`, `dflash_selector_step_f32`, `dspark_fill_mask_bf16`, `dspark_gru_in_bf16`, `dspark_gru_state_bf16`, `dspark_logits_f32`, `dspine_refine_step_f32`, `topk_f32`).
 
 ## CUDA 12.9 vs CUDA 13.4 Note
 

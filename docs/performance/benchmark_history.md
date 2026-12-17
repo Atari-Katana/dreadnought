@@ -2,7 +2,7 @@
 
 Chronological record of actual measured runs on **BEATRICE** (`NVIDIA GeForce RTX 5060 Ti`, `sm_120a`, `16,311 MiB` GDDR7, `AMD Ryzen 9 5900X 24T`, `rustc 1.94.1`, `release` build). Machine-readable records live in [benchmark_history.json](./benchmark_history.json).
 
-## 1. End-to-End Inference (`models/Qwen3.6-27B-nvfp4.infernix`, `conc=1`, `kv=fp8`, `max_new=64`, `warmup=1`, `iters=3`, `INFERNIX_TUNING_PROFILE=none`)
+## 1. End-to-End Inference (`models/Qwen3.6-27B-nvfp4.infernix`, `conc=1`, `kv=fp8`, `max_new=64`, `warmup=1`, `iters=3`, `INFER_TUNING_PROFILE=none`)
 
 | Benchmark ID | Cycle | Prompt | Load (ms) | TTFT Mean / p50 (ms) | Prefill (tok/s) | Decode Mean / p50 (tok/s) | TPOT (ms/tok) | E2E (tok/s) | Outcome | Notes |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
@@ -10,7 +10,7 @@ Chronological record of actual measured runs on **BEATRICE** (`NVIDIA GeForce RT
 | `BM-000-E2E-512` | 0 | 512 | - | - | - | - | - | - | OOM (env) | `CUDA_ERROR_OUT_OF_MEMORY` at `14,333 MiB` free VRAM (`1,569 MiB` used by desktop compositor) |
 | **`BM-010-E2E-128`** | **10** | **128** | **182329.5** | **458.59 / 459.22 (-36.3%!)** | **279.12 (+57.1%!)** | **22.65 / 22.65 (+1.2%)** | **44.16** | **59.25 (+9.1%)** | **Final (retained)** | `14,891 MiB` free VRAM, `2,679 MiB` PCIe weight spill (`weights_mib=16825.5`) bounds M=1 TPOT |
 
-## 2. GPU Kernel Microbenchmarks (`infernix-tools bench-kernels --iters 40 --warmup 8`, median of 3 reps, `none` profile)
+## 2. GPU Kernel Microbenchmarks (`infer-tools bench-kernels --iters 40 --warmup 8`, median of 3 reps, `none` profile)
 
 | Benchmark ID | Cycle | NVFP4 M=1 GEMV (ms) | NVFP4 M=1 add (ms) | NVFP4 M=128 TC (ms / TFLOP/s) | BF16 M=1 (ms) | BF16 M=128 TC (ms / TFLOP/s) | GDN dk128 T=1 / T=128 (ms) | KV FP8 Split-K 512 (ms) | Argmax V=248k (ms) | Sample V=248k (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

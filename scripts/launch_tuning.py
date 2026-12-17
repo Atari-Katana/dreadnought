@@ -1,4 +1,4 @@
-"""Active tuning profile loader for Infernix Python launcher scripts."""
+"""Active tuning profile loader for Infer Python launcher scripts."""
 
 from __future__ import annotations
 
@@ -25,14 +25,14 @@ class ScriptsTuning:
 
 
 def _resolve_profile_path() -> pathlib.Path | None:
-    env_p = os.environ.get("INFERNIX_TUNING_PROFILE", "").strip()
+    env_p = os.environ.get("INFER_TUNING_PROFILE", "").strip()
     if env_p.lower() == "none":
         return None
     if env_p:
         return pathlib.Path(env_p).expanduser()
     home = os.environ.get("HOME", "").strip()
     if home:
-        return pathlib.Path(home) / ".infernix-launcher" / "tuning.json"
+        return pathlib.Path(home) / ".infer-launcher" / "tuning.json"
     return None
 
 
@@ -57,7 +57,7 @@ def _clamp_float(
 
 
 def load_scripts_tuning() -> ScriptsTuning:
-    """Loads `scripts.*` settings from INFERNIX_TUNING_PROFILE or ~/.infernix-launcher/tuning.json."""
+    """Loads `scripts.*` settings from INFER_TUNING_PROFILE or ~/.infer-launcher/tuning.json."""
     path = _resolve_profile_path()
     if path is None or not path.is_file():
         return ScriptsTuning()

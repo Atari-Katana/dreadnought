@@ -1,30 +1,30 @@
-# Infernix Native Rust Porting Specification
+# Infer Native Rust Porting Specification
 
-> **[ARCHIVAL PHASE ZERO SPECIFICATION]**: Written during repository forensics prior to implementation (the final Rust workspace implements 6 executables, adding `infernix-tools`). See [ARCHITECTURE.md](ARCHITECTURE.md), [CLI.md](CLI.md), and [FEATURE_PARITY_MATRIX.md](FEATURE_PARITY_MATRIX.md) for current implemented state.
+> **[ARCHIVAL PHASE ZERO SPECIFICATION]**: Written during repository forensics prior to implementation (the final Rust workspace implements 6 executables, adding `infer-tools`). See [ARCHITECTURE.md](ARCHITECTURE.md), [CLI.md](CLI.md), and [FEATURE_PARITY_MATRIX.md](FEATURE_PARITY_MATRIX.md) for current implemented state.
 
 **Reference repository:** `https://github.com/Wallawalla47/Infernix`
 **Reference commit:** `262596f6ea86d4e6615c42d1262d658280340991`
 **Target workspace:** `/home/davidjackson/dreadnought`
-**Objective:** Complete, genuine, native Rust reimplementation of Infernix (`C++20 / CUDA` -> `Rust / CUDA`) with functional equivalence, independent mathematical verification, strict `<= 500` lines per source file, and single-responsibility module boundaries.
+**Objective:** Complete, genuine, native Rust reimplementation of Infer (`C++20 / CUDA` -> `Rust / CUDA`) with functional equivalence, independent mathematical verification, strict `<= 500` lines per source file, and single-responsibility module boundaries.
 
 ---
 
 ## 1. System Overview and Scope
 
-Infernix is a single-GPU, single-resident-model inference engine, server, supervisor launcher, and evaluation/conversion suite targeting NVIDIA Blackwell (`sm_120a`). Across `src/` (1,800 files, ~195k lines), `include/` (89 headers), `apps/` (133 files), `tools/` (211 files), `bench/` (209 files), `eval/` (145 files), and `tests/` (580 files), the system comprises five executables and supporting tooling:
+Infer is a single-GPU, single-resident-model inference engine, server, supervisor launcher, and evaluation/conversion suite targeting NVIDIA Blackwell (`sm_120a`). Across `src/` (1,800 files, ~195k lines), `include/` (89 headers), `apps/` (133 files), `tools/` (211 files), `bench/` (209 files), `eval/` (145 files), and `tests/` (580 files), the system comprises five executables and supporting tooling:
 
-1. **`infernix`** (`apps/cli`): Single-request CLI against a v3 `.infernix` / `.ninfer` artifact with stdout content streaming, stderr diagnostics/reasoning/stats, TOML config + CLI overrides, constrained decoding, thinking controls, and media inputs.
-2. **`infernix-serve`** (`apps/serve`): Multi-lane HTTP server exposing OpenAI Chat Completions, OpenAI Responses API, Anthropic Messages API, `/v1/decide`, `/v1/score`, `/health`, `/metrics` (Prometheus + JSON), `/monitor`, `/slots`, and `/v1/models`.
-3. **`infernix-launcher`** (`apps/launcher` + `src/launcher`): Separate supervisor process managing one `infernix-serve` child on loopback, proxying OpenAI/Anthropic requests, auto-switching models, downloading/scanning Hugging Face & local artifacts, managing API keys/routing/usage/chats, watchdog recovery, ablation runs (`tools/ablate`), and serving an embedded React 19/TypeScript WebUI.
-4. **`infernix-perplexity`** (`apps/perplexity`): Offline `EnginePurpose::CausalScoring` evaluator computing sliding-window perplexity/NLL over text and chat corpora, supporting `--lossless` and `--reference`.
-5. **`infernix-certify`** (`apps/certify`): IQS-2 numerical acceptance certifier measuring `reference`, `prefill`, and `decode` arms (with full logits capture and KLD vs llama.cpp/reference baselines).
+1. **`infer`** (`apps/cli`): Single-request CLI against a v3 `.infer` / `.ninfer` artifact with stdout content streaming, stderr diagnostics/reasoning/stats, TOML config + CLI overrides, constrained decoding, thinking controls, and media inputs.
+2. **`infer-serve`** (`apps/serve`): Multi-lane HTTP server exposing OpenAI Chat Completions, OpenAI Responses API, Anthropic Messages API, `/v1/decide`, `/v1/score`, `/health`, `/metrics` (Prometheus + JSON), `/monitor`, `/slots`, and `/v1/models`.
+3. **`infer-launcher`** (`apps/launcher` + `src/launcher`): Separate supervisor process managing one `infer-serve` child on loopback, proxying OpenAI/Anthropic requests, auto-switching models, downloading/scanning Hugging Face & local artifacts, managing API keys/routing/usage/chats, watchdog recovery, ablation runs (`tools/ablate`), and serving an embedded React 19/TypeScript WebUI.
+4. **`infer-perplexity`** (`apps/perplexity`): Offline `EnginePurpose::CausalScoring` evaluator computing sliding-window perplexity/NLL over text and chat corpora, supporting `--lossless` and `--reference`.
+5. **`infer-certify`** (`apps/certify`): IQS-2 numerical acceptance certifier measuring `reference`, `prefill`, and `decode` arms (with full logits capture and KLD vs llama.cpp/reference baselines).
 
 ---
 
 ## 2. Core Infrastructure & Memory Contracts (`src/core/`)
 
 ### 2.1 CUDA Device, Context, Streams, Events, VMM, and Graphs
-- **Device & Context (`device.cu/.h`)**: Single-GPU selection (`--device`), context/stream/event lifecycle, `CUDA_CHECK` error taxonomy separating fatal context faults from recoverable `DeviceMemoryExhausted` (`cudaErrorMemoryAllocation`) and startup `GraphMemoryExhausted`. Synchronization mode controllable via `INFERNIX_CUDA_SYNC`.
+- **Device & Context (`device.cu/.h`)**: Single-GPU selection (`--device`), context/stream/event lifecycle, `CUDA_CHECK` error taxonomy separating fatal context faults from recoverable `DeviceMemoryExhausted` (`cudaErrorMemoryAllocation`) and startup `GraphMemoryExhausted`. Synchronization mode controllable via `INFER_CUDA_SYNC`.
 - **Virtual Memory Management (`cuda_vmm.h`, `vmm_arena.cu`)**: `cuMemCreate` / `cuMemAddressReserve` / `cuMemMap` / `cuMemSetAccess` for elastic KV page pools (growing/shrinking backed pages in place without moving base pointers or page IDs) and evictable expert frame pools (`evictable_weight_pool.cu`).
 - **CUDA Graphs (`decode_graph.cpp/.h`, `decode_graph_gate.cu`)**: Per-exact-batch-size `B` graph capture and update validation. Speculative steps capture paired **Forward** and **Finish** graphs so CPU constraint-mask preparation overlaps the target forward pass.
 - **Programmatic Dependent Launch (`pdl.cuh`, `pdl_skew.cpp`)**: `cudaLaunchAttributeProgrammaticStreamSerialization` + `griddepcontrol.wait` (`enter()` / `enter_streaming()` / `trigger_dependents()`). Must include pre-wait read safety verification (equivalent to `tools/cuda_stack/check_pdl_wait.py`).
@@ -44,7 +44,7 @@ Infernix is a single-GPU, single-resident-model inference engine, server, superv
 ## 3. Artifact Container v3 & External Adapters (`src/artifact/`)
 
 ### 3.1 Binary Framing (`framing.h`, `reader.cpp`, `file_io.cpp`)
-- **Entry file** (`.infernix` or `.ninfer`): 32-byte header `[magic: "NINFER\0\x03" (8B) | json_bytes: u64 LE (8B) | artifact_id: [u8; 16] (16B)]`, followed by UTF-8 JSON at `[32, 32+json_bytes)`, zero-padded to `align_up(32+json_bytes, 4096)`, then logical payload segment 0.
+- **Entry file** (`.infer` or `.ninfer`): 32-byte header `[magic: "NINFER\0\x03" (8B) | json_bytes: u64 LE (8B) | artifact_id: [u8; 16] (16B)]`, followed by UTF-8 JSON at `[32, 32+json_bytes)`, zero-padded to `align_up(32+json_bytes, 4096)`, then logical payload segment 0.
 - **Continuation volumes** (`<entry>.part-0001`, default 32 GB decimal shard limit): 32-byte header `[magic: "NINPRT\0\x03" (8B) | part_index: u64 LE (8B) | artifact_id: [u8; 16] (16B)]`, zero-padded to 4096, then logical payload segment `part_index`.
 - **Logical payload mapping**: Objects (`tensor` 256B/4096B aligned, `resource` 1B aligned `raw_bytes_v1`) are ordered by non-overlapping offset in unified `[0, sum(payload_bytes))` address space and may span shard boundaries.
 - **Directory JSON (`schema.cpp`)**: `components` (`text`, `vision`, `mtp`, `dflash`, `dflash2`, `dspark`, `dspine`, plus `proposal`), `objects`, `bindings` (whole `object` or ordered `parts` `[begin, end)` in logical element coords), `uses` (`parameter`, `input`, `activation_policy` in `{A16Only, AllowA8, AllowA4}`, `auxiliaries`), `files`, `metadata`, `provenance`.
@@ -68,7 +68,7 @@ Infernix is a single-GPU, single-resident-model inference engine, server, superv
 - **GGUF verbatim (`ggml_*`)**: `ggml_q2_0`, `ggml_q5_0`, `ggml_q4_k`, `ggml_q5_k`, `ggml_q6_k`, `ggml_iq2_xxs`, `ggml_iq2_xs`, `ggml_iq2_s`, `ggml_iq3_xxs`, `ggml_iq3_s`, `ggml_iq4_xs`, `ggml_iq4_nl`, plus `ggml_q8_0` (PLE `.ngram` row format).
 - **Load-time only**: `bf16_p12` (`P12Rows`: 8-bit sign+mantissa, 4-bit exponent offset + escape list), `q8_tiles16` (`Q8Tiles16` for Inkling 2 DMMA).
 
-### 4.2 8 KV Cache Profiles (`include/infernix/kv_format.h`)
+### 4.2 8 KV Cache Profiles (`include/infer/kv_format.h`)
 All growing pools use `P = 64` tokens/page, page-major `[X, P, H, N_phys]` (Main/MTP) or head-major `[X, P, N_phys, H]` (DFlash Full):
 1. `bf16` (K BF16, V FP16; or V BF16 on `--lossless`)
 2. `bf16p` (`Bf16Packed`: lossless 12-bit + 8B side record/row, 784 B vs 1024 B/tok/head at D=256)
@@ -81,7 +81,7 @@ All growing pools use `P = 64` tokens/page, page-major `[X, P, H, N_phys]` (Main
 
 ---
 
-## 5. Mathematical Operations (`include/infernix/ops/` — 86 Contract Headers)
+## 5. Mathematical Operations (`include/infer/ops/` — 86 Contract Headers)
 
 Ops are divided into closed semantic families (`wrapper` -> `launcher` -> `kernel`) covering:
 - **Linear & Fused Linear**: `linear`, `linear_add`, `linear_pair`, `linear_swiglu`, `linear_topk`, `attn_input_proj`, `gdn_input_proj`, `gdn_gating_proj`, `projection_fp32`, `ggml_linear`, `rg16_linear`, `screened_head` (2-bit screened top-k/greedy LM head), `bf16_p12`, `q8_encode`, `q8_g32`. Includes non-RDC SM120 warp-specialized `setmaxnreg` kernels (`nvfp4`, `f16acc`, `q8-dual-int8`).
@@ -116,7 +116,7 @@ Ops are divided into closed semantic families (`wrapper` -> `launcher` -> `kerne
 - **Text (`src/text/`)**: Hand-written BPE tokenizers (`Qwen`, `Qwen4` tiktoken `ignore_merges`, `Inkling`), Jinja2 chat templates (`llama-jinja` semantics + source-coordinate tracking + role lowering), GBNF/Regex/JSON/JSON-Schema/Choice constrained grammar compiler/matcher (`xgrammar` semantics + shared per-vocab grammar cache), tool-call parser (strict & tolerant), reasoning loop guard, thinking budget suffix injection, citations.
 - **Media (`src/media/`)**: FFmpeg video/frame extraction, `libjpeg-turbo` & PNG decoding, Pillow-compatible image resizing, optional PDFium PDF rasterization, single-flight bounded media preprocess cache (`media_cache_bytes`, `media_live_bytes`), and `libcurl`-equivalent HTTP(S)/data-URI/local media acquisition (`src/product/media_acquire/`).
 - **Serving (`src/serve/`)**: All OpenAI (`/v1/chat/completions`, `/v1/responses` + `input_tokens`, `GET /{id}`, `DELETE /{id}`, `/{id}/input_items`, WebSocket `426` hint), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`, tool search), `/v1/decide` (alias `/v1/systemone`), `/v1/score`, `/v1/models`, `/health`, `/metrics`, `/monitor`, `/slots`, doubled `/v1/v1/...` prefix, SSE streaming, tool-loop guard, reasoning store, bearer API key auth, CORS, and terminal live stats panel (`console_stats`).
-- **Launcher (`src/launcher/`, `apps/launcher/web/`)**: Supervises `infernix-serve` child (death-with-parent via `PR_SET_PDEATHSIG` on Linux / Job Object on Windows), HTTP proxy with keep-alive and model auto-switching, watchdog, library scanner, HF Hub downloader with resume & SHA-256, API keys, model routing, usage/chat persistence, system telemetry (`hwmon`, NVML/sysfs, RAM), ablation orchestration (`tools/ablate`), self-update, and embedded Vite/React/TS WebUI.
+- **Launcher (`src/launcher/`, `apps/launcher/web/`)**: Supervises `infer-serve` child (death-with-parent via `PR_SET_PDEATHSIG` on Linux / Job Object on Windows), HTTP proxy with keep-alive and model auto-switching, watchdog, library scanner, HF Hub downloader with resume & SHA-256, API keys, model routing, usage/chat persistence, system telemetry (`hwmon`, NVML/sysfs, RAM), ablation orchestration (`tools/ablate`), self-update, and embedded Vite/React/TS WebUI.
 
 ---
 

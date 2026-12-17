@@ -125,7 +125,7 @@ def test_hosts_relative_cwd_and_clean_shutdown() -> None:
             rel_data = f"data_{host.replace(':', '_')}"
             env = os.environ.copy()
             env["NO_COLOR"] = "1"
-            env["INFERNIX_DEFAULT_MODEL"] = "none"
+            env["INFER_DEFAULT_MODEL"] = "none"
             p = subprocess.Popen(
                 [LAUNCH, "--no-build", "--no-browser", "--host", host, "--port", str(port),
                  "--data-dir", rel_data, "--", "--no-autoload"],
@@ -152,10 +152,10 @@ def test_hosts_relative_cwd_and_clean_shutdown() -> None:
                 p.send_signal(signal.SIGINT)
                 out, _ = p.communicate(timeout=10)
                 assert p.returncode == 0, f"non-zero exit {p.returncode} for host={host}:\n{out}"
-                assert (tmp / rel_data / "infernix-launcher.json").is_file(), (
+                assert (tmp / rel_data / "infer-launcher.json").is_file(), (
                     f"relative --data-dir was not resolved against caller cwd {tmp}"
                 )
-                assert not (tmp / rel_data / "infernix-launcher.lock").exists(), (
+                assert not (tmp / rel_data / "infer-launcher.lock").exists(), (
                     f"stale lockfile left behind for host={host}"
                 )
                 if ":" in host:
@@ -167,7 +167,7 @@ def test_hosts_relative_cwd_and_clean_shutdown() -> None:
 
 
 def test_missing_serve_model_fails_fast() -> None:
-    rc, out = run_cmd(["--serve", "/nonexistent/missing.infernix", "--no-build", "--port", str(free_port())])
+    rc, out = run_cmd(["--serve", "/nonexistent/missing.infer", "--no-build", "--port", str(free_port())])
     assert rc != 0
     assert "not found" in out.lower()
 
@@ -177,12 +177,12 @@ def test_launch_tuning_profile_formats() -> None:
         sys.path.insert(0, str(ROOT / "scripts"))
     import launch_tuning
 
-    prev = os.environ.get("INFERNIX_TUNING_PROFILE")
+    prev = os.environ.get("INFER_TUNING_PROFILE")
     try:
         with tempfile.TemporaryDirectory() as tmp:
             td = pathlib.Path(tmp)
             # 1. "none" must disable loading even if home has a file.
-            os.environ["INFERNIX_TUNING_PROFILE"] = "none"
+            os.environ["INFER_TUNING_PROFILE"] = "none"
             assert launch_tuning._resolve_profile_path() is None
             cfg_none = launch_tuning.load_scripts_tuning()
             assert cfg_none.tui_max_box_width == 96
@@ -190,7 +190,7 @@ def test_launch_tuning_profile_formats() -> None:
             # 2. JSON profile loads overrides.
             jp = td / "tuning.json"
             jp.write_text('{"config":{"scripts":{"tui_max_box_width":72,"probe_timeout_secs":19}}}', encoding="utf-8")
-            os.environ["INFERNIX_TUNING_PROFILE"] = str(jp)
+            os.environ["INFER_TUNING_PROFILE"] = str(jp)
             cfg_json = launch_tuning.load_scripts_tuning()
             assert cfg_json.tui_max_box_width == 72
             assert cfg_json.probe_timeout_secs == 19
@@ -198,15 +198,15 @@ def test_launch_tuning_profile_formats() -> None:
             # 3. TOML profile loads overrides via tomllib.
             tp = td / "tuning.toml"
             tp.write_text("[config.scripts]\ntui_max_box_width = 84\nprobe_timeout_secs = 27\n", encoding="utf-8")
-            os.environ["INFERNIX_TUNING_PROFILE"] = str(tp)
+            os.environ["INFER_TUNING_PROFILE"] = str(tp)
             cfg_toml = launch_tuning.load_scripts_tuning()
             assert cfg_toml.tui_max_box_width == 84
             assert cfg_toml.probe_timeout_secs == 27
     finally:
         if prev is None:
-            os.environ.pop("INFERNIX_TUNING_PROFILE", None)
+            os.environ.pop("INFER_TUNING_PROFILE", None)
         else:
-            os.environ["INFERNIX_TUNING_PROFILE"] = prev
+            os.environ["INFER_TUNING_PROFILE"] = prev
 
 
 def main() -> int:

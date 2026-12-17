@@ -296,7 +296,7 @@ def render_dashboard(st: Style, m: DashModel, box_w: int = BOX_W) -> list[str]:
         st.gradient("█▀▄ █▀█ █▀▀ ▄▀█ █▀▄ █▄ █ █▀█ █ █ █▀▀ █ █ ▀█▀", PAL_CYBER, bold=True),
         st.gradient("█▄▀ █▀▄ ██▄ █▀█ █▄▀ █ ▀█ █▄█ ▀▄█ █▄█ █▀█  █ ", PAL_EMERALD, bold=True)
         + "  "
-        + st.fg(MUTED_RGB, f"Infernix Rust v{m.version} · {m.mode_label} · {m.profile}"),
+        + st.fg(MUTED_RGB, f"Infer Rust v{m.version} · {m.mode_label} · {m.profile}"),
     ]
     lines = frame_box(st, "", banner, inner_w=inner_w)
 
@@ -357,7 +357,7 @@ def render_dashboard(st: Style, m: DashModel, box_w: int = BOX_W) -> list[str]:
 
 def render_bin_pill(st: Style, item: tuple[str, str, float]) -> str:
     name, state, mib = item
-    short = name.replace("infernix-", "")
+    short = name.replace("infer-", "")
     if state == "ok":
         return f"{st.fg(OK_RGB, '✓')} {st.fg(TEXT_RGB, f'{short:<10}')} {st.fg(MUTED_RGB, f'{mib:5.1f}M')}"
     if state == "fail":

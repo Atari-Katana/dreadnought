@@ -14,12 +14,12 @@ from launch_tuning import SCRIPTS_TUNING
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BINARIES = (
-    "infernix",
-    "infernix-serve",
-    "infernix-launcher",
-    "infernix-perplexity",
-    "infernix-certify",
-    "infernix-tools",
+    "infer",
+    "infer-serve",
+    "infer-launcher",
+    "infer-perplexity",
+    "infer-certify",
+    "infer-tools",
 )
 
 
@@ -146,8 +146,8 @@ def stage_webui(
     panel: LivePanel, model: DashModel, stg: StageState, no_build: bool, rebuild: bool
 ) -> None:
     t0 = time.monotonic()
-    asset = ROOT / "apps/infernix-launcher/assets/index.html"
-    web = ROOT / "apps/infernix-launcher/web"
+    asset = ROOT / "apps/infer-launcher/assets/index.html"
+    web = ROOT / "apps/infer-launcher/web"
     if no_build:
         if not asset.is_file():
             raise RuntimeError("WebUI bundle missing and --no-build was set")

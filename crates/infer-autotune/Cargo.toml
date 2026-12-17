@@ -1,0 +1,27 @@
+[package]
+name = "infer-autotune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+infer-core = { workspace = true }
+infer-artifact = { workspace = true }
+infer-ops = { workspace = true }
+infer-text = { workspace = true }
+infer-media = { workspace = true }
+infer-models = { workspace = true }
+infer-runtime = { workspace = true }
+infer-product = { workspace = true }
+infer-serving = { workspace = true }
+infer-launcher-core = { workspace = true }
+
+half = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

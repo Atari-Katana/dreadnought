@@ -1,8 +1,8 @@
 # Numerical Validation
 
-All mathematical operations executed on GPU via `infernix-ops`, model/drafter forward pipelines in `infernix-models`, quantization codecs in `infernix-tools`, and KLD comparisons in `infernix-certify` are validated against independent pure-Rust FP64 CPU reference implementations (no self-consistent/mocked tolerances).
+All mathematical operations executed on GPU via `infer-ops`, model/drafter forward pipelines in `infer-models`, quantization codecs in `infer-tools`, and KLD comparisons in `infer-certify` are validated against independent pure-Rust FP64 CPU reference implementations (no self-consistent/mocked tolerances).
 
-## Validated Kernel & Operator Suites (`crates/infernix-ops/tests/`)
+## Validated Kernel & Operator Suites (`crates/infer-ops/tests/`)
 
 - **`ops_elementwise_norm_rope.rs`**:
   - Residual add, SiLU*gate, Sigmoid*gate, RMSNorm (zero-centered & biased), fused RMSNorm+QKV/RoPE epilogue, partial RoPE (NeoX & GPT-J pairing), YaRN inverse-frequency scaling, MRoPE section indexing.
@@ -24,8 +24,8 @@ All mathematical operations executed on GPU via `infernix-ops`, model/drafter fo
 - **Neural Drafter Oracles (`drafter_gpu`, 5/5 passing)**: Validates GPU logits, selected tokens, edge scores, `rank=512` sliding window (`cl > win`), and end-to-end GDN/KV/drafter snapshot rollback parity for `Mtp`, `DFlash2`, `DSpark`, and `DSpine` against independent FP64 CPU references, plus `UnsupportedArchitecture` rejections for vanilla `DFlash` and Qwen4 `Mtp`.
 - **Quantized Artifact Conversion (`tools_e2e::quantize_safetensors_codecs_and_gpu_linear_e2e`)**: Validates `convert-safetensors --dtype fp8|q8|q4|nvfp4` payloads via CPU `f64` decoders (`decode_fp8_row_scale_f64`, `decode_row_split_f64`, `decode_nvfp4_block_scale_f64`) and live GPU `linear` execution against FP64 matrix-multiply references.
 
-## Certification & `llama.cpp` KLD Parity (`infernix-certify`)
+## Certification & `llama.cpp` KLD Parity (`infer-certify`)
 
-- **IQS-2 Top-K KL & Flip Rate**: `infernix-certify reference` + `verify` cross-check on RTX 5060 Ti confirmed exact top-K KL self-consistency (`mean_kl = -1.84e-18`, `top1_flip_rate = 0.0`).
+- **IQS-2 Top-K KL & Flip Rate**: `infer-certify reference` + `verify` cross-check on RTX 5060 Ti confirmed exact top-K KL self-consistency (`mean_kl = -1.84e-18`, `top1_flip_rate = 0.0`).
 - **`llama.cpp` `_logits_` KLD Parity (`llama_kld.rs`, `llama_kld_test.rs` 5/5 passing)**: Validates `_logits_` binary base roundtrip and row padding (`BaseReader`/`BaseWriter`), corrupt/truncated/overflow header rejection, exact ties-to-even `round_to_bf16` and `round_to_bf16_under_softcap`, per-position `kld` / `p_diff` / `same_top` / `nll` / `nll_base` / `kld_top` vs FP64 softmax oracle, and CLI E2E execution (`llama-compare`, `llama-rows` with `--stride`, `--chunks`, `--round-logits bf16`, `--softcap`).
-- **Deterministic Reproducibility**: `infernix-tools digest` executed twice in separate release processes on RTX 5060 Ti produced identical SHA-256 token digests (`d622bf8a4179743e951d80f996f5d7cbca64af672415fb04ea7afce7a9f1173d`).
+- **Deterministic Reproducibility**: `infer-tools digest` executed twice in separate release processes on RTX 5060 Ti produced identical SHA-256 token digests (`d622bf8a4179743e951d80f996f5d7cbca64af672415fb04ea7afce7a9f1173d`).

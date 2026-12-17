@@ -16,7 +16,7 @@ Ensure `$HOME/.local/bin` (or `$PREFIX/bin`) is on `PATH`.
 
 - `libcuda.so.1` (from the NVIDIA GPU driver)
 - `libnvrtc.so` (from the CUDA toolkit or driver runtime; `/usr/local/cuda/lib64` should be on `ldconfig` / `LD_LIBRARY_PATH` if not in standard system library paths)
-- `nvidia-smi` (optional, used by `infernix-launcher` telemetry for GPU temp/utilization alongside CUDA driver memory queries)
+- `nvidia-smi` (optional, used by `infer-launcher` telemetry for GPU temp/utilization alongside CUDA driver memory queries)
 
 ## Windows Packaging
 
@@ -28,4 +28,4 @@ Run the PowerShell release bundler from a Windows developer shell with Rust and 
 .\packaging\windows\package_release.ps1 -OutDir dist -Version 0.1.0
 ```
 
-This builds release binaries (`*.exe`), copies `README.md` and `docs/`, and creates `dist/infernix-0.1.0-windows-x64.zip`.
+This builds release binaries (`*.exe`), copies `README.md` and `docs/`, and creates `dist/infer-0.1.0-windows-x64.zip`.

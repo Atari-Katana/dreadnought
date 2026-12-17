@@ -5,8 +5,8 @@
     "timestamp_utc": "2026-12-12T09:48:13Z",
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+working_tree",
-    "modified_files": ["apps/infernix-tools/src/bench_kernels_cmd.rs", "apps/infernix-tools/src/main.rs"],
-    "benchmark_name": "bench-infer Qwen3.6-27B-nvfp4 128p FP8-KV (INFERNIX_TUNING_PROFILE=none)",
+    "modified_files": ["apps/infer-tools/src/bench_kernels_cmd.rs", "apps/infer-tools/src/main.rs"],
+    "benchmark_name": "bench-infer Qwen3.6-27B-nvfp4 128p FP8-KV (INFER_TUNING_PROFILE=none)",
     "subsystem": "e2e_inference",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, 16311 MiB), Ryzen 9 5900X 24T, 31 GiB RAM",
     "build_config": "release (--profile release), rustc 1.94.1, NVRTC sm_120a",
@@ -45,7 +45,7 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+working_tree",
     "modified_files": [],
-    "benchmark_name": "bench-infer Qwen3.6-27B-nvfp4 512p FP8-KV (INFERNIX_TUNING_PROFILE=none)",
+    "benchmark_name": "bench-infer Qwen3.6-27B-nvfp4 512p FP8-KV (INFER_TUNING_PROFILE=none)",
     "subsystem": "e2e_inference",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (14333 MiB free, 1569 MiB used by compositor)",
     "build_config": "release",
@@ -73,11 +73,11 @@
     "timestamp_utc": "2026-12-12T09:44:20Z",
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+working_tree",
-    "modified_files": ["apps/infernix-tools/src/bench_kernels_cmd.rs"],
-    "benchmark_name": "infernix-tools bench-kernels + bench-gpu --m 32 --n 4096 --k 4096",
+    "modified_files": ["apps/infer-tools/src/bench_kernels_cmd.rs"],
+    "benchmark_name": "infer-tools bench-kernels + bench-gpu --m 32 --n 4096 --k 4096",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a)",
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 8
@@ -125,7 +125,7 @@
     "benchmark_name": "autotune run --mode quick --domain text --domain serving --domain tools --domain runtime --dry-run --json",
     "subsystem": "cpu_and_serving",
     "hardware": "AMD Ryzen 9 5900X 24T, 31 GiB RAM",
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "domains": ["text", "serving", "tools", "runtime"]
     },
@@ -153,14 +153,14 @@
     "timestamp_utc": "2026-12-12T10:06:00Z",
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle1",
-    "modified_files": ["crates/infernix-ops/kernels/device_math.cuh", "crates/infernix-ops/kernels/quant_dot.cuh"],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "modified_files": ["crates/infer-ops/kernels/device_math.cuh", "crates/infer-ops/kernels/quant_dot.cuh"],
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 2857/14001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 81,
     "env_vram_free_mib": 14276,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -207,17 +207,17 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle2",
     "modified_files": [
-      "crates/infernix-ops/kernels/linear_quant_tc.cu",
-      "crates/infernix-ops/kernels/quant_tile_smem.cuh",
-      "crates/infernix-core/src/tuning/types_core_ops.rs"
+      "crates/infer-ops/kernels/linear_quant_tc.cu",
+      "crates/infer-ops/kernels/quant_tile_smem.cuh",
+      "crates/infer-core/src/tuning/types_core_ops.rs"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 1387->2857/14001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 33,
     "env_vram_free_mib": 14220,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -264,21 +264,21 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle3-attempt1",
     "modified_files": [
-      "crates/infernix-ops/kernels/quant_dot.cuh",
-      "crates/infernix-ops/kernels/quant_dot_nvfp4.cuh",
-      "crates/infernix-ops/kernels/linear_fused.cu",
-      "crates/infernix-ops/src/linear.rs",
-      "crates/infernix-ops/src/linear_tc.rs",
-      "crates/infernix-ops/src/linear_fused.rs",
-      "crates/infernix-ops/src/mixer_proj.rs"
+      "crates/infer-ops/kernels/quant_dot.cuh",
+      "crates/infer-ops/kernels/quant_dot_nvfp4.cuh",
+      "crates/infer-ops/kernels/linear_fused.cu",
+      "crates/infer-ops/src/linear.rs",
+      "crates/infer-ops/src/linear_tc.rs",
+      "crates/infer-ops/src/linear_fused.rs",
+      "crates/infer-ops/src/mixer_proj.rs"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 1462/7001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 14,
     "env_vram_free_mib": 14220,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -325,18 +325,18 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle3-attempt2",
     "modified_files": [
-      "crates/infernix-ops/kernels/quant_dot.cuh",
-      "crates/infernix-ops/kernels/quant_dot_nvfp4.cuh",
-      "crates/infernix-ops/kernels/linear_fused.cu",
-      "crates/infernix-ops/src/linear_fused.rs"
+      "crates/infer-ops/kernels/quant_dot.cuh",
+      "crates/infer-ops/kernels/quant_dot_nvfp4.cuh",
+      "crates/infer-ops/kernels/linear_fused.cu",
+      "crates/infer-ops/src/linear_fused.rs"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 1402/7001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 15,
     "env_vram_free_mib": 14153,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -383,22 +383,22 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle3",
     "modified_files": [
-      "crates/infernix-ops/kernels/quant_dot.cuh",
-      "crates/infernix-ops/kernels/quant_dot_nvfp4.cuh",
-      "crates/infernix-ops/kernels/linear_fused.cu",
-      "crates/infernix-ops/src/linear.rs",
-      "crates/infernix-ops/src/linear_tc.rs",
-      "crates/infernix-ops/src/linear_fused.rs",
-      "crates/infernix-ops/src/mixer_proj.rs",
-      "crates/infernix-ops/src/lib.rs"
+      "crates/infer-ops/kernels/quant_dot.cuh",
+      "crates/infer-ops/kernels/quant_dot_nvfp4.cuh",
+      "crates/infer-ops/kernels/linear_fused.cu",
+      "crates/infer-ops/src/linear.rs",
+      "crates/infer-ops/src/linear_tc.rs",
+      "crates/infer-ops/src/linear_fused.rs",
+      "crates/infer-ops/src/mixer_proj.rs",
+      "crates/infer-ops/src/lib.rs"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 2842/14001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 83,
     "env_vram_free_mib": 14161,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -445,18 +445,18 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle4",
     "modified_files": [
-      "crates/infernix-ops/kernels/linear_tiled.cu",
-      "crates/infernix-ops/kernels/linear_quant_tc.cu",
-      "crates/infernix-ops/src/linear_tc.rs",
-      "crates/infernix-core/src/tuning/types_core_ops.rs"
+      "crates/infer-ops/kernels/linear_tiled.cu",
+      "crates/infer-ops/kernels/linear_quant_tc.cu",
+      "crates/infer-ops/src/linear_tc.rs",
+      "crates/infer-core/src/tuning/types_core_ops.rs"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 2842/14001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 84,
     "env_vram_free_mib": 14161,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -504,17 +504,17 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle4",
     "modified_files": [
-      "crates/infernix-ops/kernels/linear_tiled.cu",
-      "crates/infernix-ops/src/linear_tc.rs",
-      "crates/infernix-core/src/tuning/types_core_ops.rs"
+      "crates/infer-ops/kernels/linear_tiled.cu",
+      "crates/infer-ops/src/linear_tc.rs",
+      "crates/infer-core/src/tuning/types_core_ops.rs"
     ],
-    "benchmark_name": "infernix-tools bench-gpu --m 32 --n 4096 --k 4096 --iters 40",
+    "benchmark_name": "infer-tools bench-gpu --m 32 --n 4096 --k 4096 --iters 40",
     "subsystem": "gpu_bf16_linear",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 2842/14001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 84,
     "env_vram_free_mib": 14161,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "m": 32,
       "n": 4096,
@@ -543,15 +543,15 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle5-attempt1",
     "modified_files": [
-      "crates/infernix-ops/kernels/linear_attention.cu"
+      "crates/infer-ops/kernels/linear_attention.cu"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 2857/14001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 83,
     "env_vram_free_mib": 14161,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -585,15 +585,15 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle5-attempt2",
     "modified_files": [
-      "crates/infernix-ops/kernels/linear_attention.cu"
+      "crates/infer-ops/kernels/linear_attention.cu"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 2857/14001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 83,
     "env_vram_free_mib": 14161,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -620,15 +620,15 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle5",
     "modified_files": [
-      "crates/infernix-ops/kernels/linear_attention.cu"
+      "crates/infer-ops/kernels/linear_attention.cu"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 2850/14001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 82,
     "env_vram_free_mib": 14159,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -671,17 +671,17 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle6",
     "modified_files": [
-      "crates/infernix-ops/kernels/sampling_helpers.cuh",
-      "crates/infernix-ops/kernels/sampling.cu",
-      "crates/infernix-ops/src/moe_sampling.rs"
+      "crates/infer-ops/kernels/sampling_helpers.cuh",
+      "crates/infer-ops/kernels/sampling.cu",
+      "crates/infer-ops/src/moe_sampling.rs"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 2857/14001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 84,
     "env_vram_free_mib": 14162,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -724,17 +724,17 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle7",
     "modified_files": [
-      "crates/infernix-ops/kernels/kv_cache_fast.cuh",
-      "crates/infernix-ops/kernels/kv_cache_quant.cu",
-      "crates/infernix-ops/src/kv_quant.rs"
+      "crates/infer-ops/kernels/kv_cache_fast.cuh",
+      "crates/infer-ops/kernels/kv_cache_quant.cu",
+      "crates/infer-ops/src/kv_quant.rs"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 2857/14001 MHz)",
     "env_state": "contended_graphics",
     "env_gpu_util_pct": 83,
     "env_vram_free_mib": 14155,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -777,11 +777,11 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle8",
     "modified_files": [
-      "crates/infernix-core/src/dtype.rs",
-      "apps/infernix-tools/src/quantize.rs",
-      "crates/infernix-autotune/src/tuner_tools_scripts.rs"
+      "crates/infer-core/src/dtype.rs",
+      "apps/infer-tools/src/quantize.rs",
+      "crates/infer-autotune/src/tuner_tools_scripts.rs"
     ],
-    "benchmark_name": "infernix-tools autotune run --mode quick --domain tools --dry-run --json",
+    "benchmark_name": "infer-tools autotune run --mode quick --domain tools --dry-run --json",
     "subsystem": "cpu_quantizer",
     "hardware": "AMD Ryzen 9 5900X (12C/24T), NVIDIA GeForce RTX 5060 Ti",
     "env_state": "cpu_bench",
@@ -817,15 +817,15 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle9",
     "modified_files": [
-      "crates/infernix-serving/src/lib.rs",
-      "crates/infernix-serving/src/tool_search_bm25.rs",
-      "crates/infernix-serving/src/tool_search.rs",
-      "crates/infernix-serving/src/tool_calls.rs",
-      "crates/infernix-serving/src/citations.rs",
-      "crates/infernix-runtime/src/prefix_index.rs",
-      "crates/infernix-text/src/tokenizer.rs"
+      "crates/infer-serving/src/lib.rs",
+      "crates/infer-serving/src/tool_search_bm25.rs",
+      "crates/infer-serving/src/tool_search.rs",
+      "crates/infer-serving/src/tool_calls.rs",
+      "crates/infer-serving/src/citations.rs",
+      "crates/infer-runtime/src/prefix_index.rs",
+      "crates/infer-text/src/tokenizer.rs"
     ],
-    "benchmark_name": "infernix-tools autotune run --mode quick --domain text --domain serving --domain runtime --dry-run --json",
+    "benchmark_name": "infer-tools autotune run --mode quick --domain text --domain serving --domain runtime --dry-run --json",
     "subsystem": "cpu_and_serving",
     "hardware": "AMD Ryzen 9 5900X (12C/24T), 31 GiB RAM",
     "env_state": "cpu_bench",
@@ -869,17 +869,17 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle10_pre",
     "modified_files": [
-      "apps/infernix-tools/src/bench_kernels_cmd.rs",
-      "apps/infernix-tools/src/bench_kernels_helpers.rs",
-      "apps/infernix-tools/src/main.rs"
+      "apps/infer-tools/src/bench_kernels_cmd.rs",
+      "apps/infer-tools/src/bench_kernels_helpers.rs",
+      "apps/infer-tools/src/main.rs"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16 (pre-OPT-10 elementwise baseline)",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16 (pre-OPT-10 elementwise baseline)",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a, clocks 705/810->boost)",
     "env_state": "uncontended_idle",
     "env_gpu_util_pct": 13,
     "env_vram_free_mib": 14891,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -915,19 +915,19 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle10",
     "modified_files": [
-      "crates/infernix-ops/kernels/elementwise.cu",
-      "crates/infernix-ops/src/elementwise.rs",
-      "apps/infernix-tools/src/bench_kernels_cmd.rs",
-      "apps/infernix-tools/src/bench_kernels_helpers.rs",
-      "apps/infernix-tools/src/main.rs"
+      "crates/infer-ops/kernels/elementwise.cu",
+      "crates/infer-ops/src/elementwise.rs",
+      "apps/infer-tools/src/bench_kernels_cmd.rs",
+      "apps/infer-tools/src/bench_kernels_helpers.rs",
+      "apps/infer-tools/src/main.rs"
     ],
-    "benchmark_name": "infernix-tools bench-kernels --iters 40 --warmup 16",
+    "benchmark_name": "infer-tools bench-kernels --iters 40 --warmup 16",
     "subsystem": "gpu_kernels",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a)",
     "env_state": "uncontended_idle",
     "env_gpu_util_pct": 11,
     "env_vram_free_mib": 14891,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "iters_per_rep": 40,
       "warmup": 16
@@ -980,13 +980,13 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle10",
     "modified_files": [],
-    "benchmark_name": "infernix-tools bench-gpu --m 32 --n 4096 --k 4096 --iters 40",
+    "benchmark_name": "infer-tools bench-gpu --m 32 --n 4096 --k 4096 --iters 40",
     "subsystem": "gpu_gemm",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (sm_120a)",
     "env_state": "uncontended_idle",
     "env_gpu_util_pct": 11,
     "env_vram_free_mib": 14891,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "m": 32,
       "n": 4096,
@@ -1017,7 +1017,7 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle10",
     "modified_files": [],
-    "benchmark_name": "infernix-tools autotune run --mode quick --domain text --domain serving --domain tools --domain runtime --dry-run --json",
+    "benchmark_name": "infer-tools autotune run --mode quick --domain text --domain serving --domain tools --domain runtime --dry-run --json",
     "subsystem": "cpu_and_serving",
     "hardware": "AMD Ryzen 9 5900X (12C/24T), 31 GiB RAM",
     "env_state": "cpu_bench",
@@ -1057,13 +1057,13 @@
     "git_commit": "ed50abb",
     "source_revision": "ed50abb+cycle10",
     "modified_files": [],
-    "benchmark_name": "infernix-tools bench-infer models/Qwen3.6-27B-nvfp4.infernix --kv-dtype fp8 --concurrency 1 --prompt-tokens 128 --max-new 64 --warmup 1 --iters 3 --json",
+    "benchmark_name": "infer-tools bench-infer models/Qwen3.6-27B-nvfp4.infernix --kv-dtype fp8 --concurrency 1 --prompt-tokens 128 --max-new 64 --warmup 1 --iters 3 --json",
     "subsystem": "end_to_end_inference",
     "hardware": "NVIDIA GeForce RTX 5060 Ti (16,311 MiB GDDR7), AMD Ryzen 9 5900X",
     "env_state": "uncontended_idle",
     "env_gpu_util_pct": 11,
     "env_vram_free_mib": 14891,
-    "build_config": "release, INFERNIX_TUNING_PROFILE=none",
+    "build_config": "release, INFER_TUNING_PROFILE=none",
     "workload": {
       "artifact": "models/Qwen3.6-27B-nvfp4.infernix",
       "prompt_tokens": 128,

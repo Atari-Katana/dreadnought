@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated repository audit gate for Infernix native Rust reimplementation."""
+"""Automated repository audit gate for Infer native Rust reimplementation."""
 
 from __future__ import annotations
 
@@ -39,23 +39,23 @@ WARN_LINES = 400
 
 # Strictly acyclic tier hierarchy matching docs/RUST_ARCHITECTURE.md.
 CRATE_TIERS: dict[str, int] = {
-    "infernix-core": 0,
-    "infernix-artifact": 1,
-    "infernix-text": 1,
-    "infernix-media": 1,
-    "infernix-ops": 1,
-    "infernix-models": 2,
-    "infernix-runtime": 3,
-    "infernix-product": 4,
-    "infernix-serving": 5,
-    "infernix-launcher-core": 5,
-    "infernix-autotune": 6,
-    "infernix": 7,
-    "infernix-serve": 7,
-    "infernix-launcher": 7,
-    "infernix-perplexity": 7,
-    "infernix-certify": 7,
-    "infernix-tools": 7,
+    "infer-core": 0,
+    "infer-artifact": 1,
+    "infer-text": 1,
+    "infer-media": 1,
+    "infer-ops": 1,
+    "infer-models": 2,
+    "infer-runtime": 3,
+    "infer-product": 4,
+    "infer-serving": 5,
+    "infer-launcher-core": 5,
+    "infer-autotune": 6,
+    "infer": 7,
+    "infer-serve": 7,
+    "infer-launcher": 7,
+    "infer-perplexity": 7,
+    "infer-certify": 7,
+    "infer-tools": 7,
 }
 
 
@@ -102,7 +102,7 @@ def check_files() -> tuple[list[str], list[str]]:
 
 def check_crate_dag() -> list[str]:
     errors: list[str] = []
-    dep_re = re.compile(r"^\s*(infernix-[a-z0-9-]+)\s*=")
+    dep_re = re.compile(r"^\s*(infer-[a-z0-9-]+)\s*=")
     for cargo_toml in sorted(ROOT.glob("crates/*/Cargo.toml")) + sorted(
         ROOT.glob("apps/*/Cargo.toml")
     ):

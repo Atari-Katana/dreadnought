@@ -1,6 +1,6 @@
 # Final Performance Audit Report — 10-Cycle Optimization Campaign
 
-- **Campaign Scope:** Cycles 0–10 (`OPT-01` through `OPT-10`) across Infernix CUDA (`sm_120a`) kernels, NVRTC tuning defaults, quantization tools, HTTP serving, runtime caching, and text processing.
+- **Campaign Scope:** Cycles 0–10 (`OPT-01` through `OPT-10`) across Infer CUDA (`sm_120a`) kernels, NVRTC tuning defaults, quantization tools, HTTP serving, runtime caching, and text processing.
 - **Hardware Baseline:** `NVIDIA GeForce RTX 5060 Ti` (`sm_120a`, `16,311 MiB` GDDR7, `36` SMs, `448 GB/s`), `AMD Ryzen 9 5900X` (`12C/24T`), `31 GiB` RAM, Fedora 44 x86_64, `rustc 1.94.1`, `release` build.
 - **Persistent Audit Trail:**
   - [Optimization Register](./optimization_register.md)
@@ -12,7 +12,7 @@
 
 ## 1. End-to-End Inference Summary (`models/Qwen3.6-27B-nvfp4.infernix`)
 
-Workload: `infernix-tools bench-infer models/Qwen3.6-27B-nvfp4.infernix --kv-dtype fp8 --concurrency 1 --prompt-tokens 128 --max-new 64 --warmup 1 --iters 3 --json` (`INFERNIX_TUNING_PROFILE=none`).
+Workload: `infer-tools bench-infer models/Qwen3.6-27B-nvfp4.infernix --kv-dtype fp8 --concurrency 1 --prompt-tokens 128 --max-new 64 --warmup 1 --iters 3 --json` (`INFER_TUNING_PROFILE=none`).
 
 | Metric | Cycle 0 (`BM-000-E2E-128`) | Cycle 10 (`BM-010-E2E-128`) | Delta | Journal / Findings |
 |---|---:|---:|---:|---|
@@ -32,7 +32,7 @@ Workload: `infernix-tools bench-infer models/Qwen3.6-27B-nvfp4.infernix --kv-dty
 
 ## 2. Uncontended GPU Kernel Comparison (`BM-000-GPU-KERNELS` vs `BM-010-GPU-KERNELS`)
 
-Command: `INFERNIX_TUNING_PROFILE=none ./target/release/infernix-tools bench-kernels --iters 40 --warmup 16 --json` (`uncontended_idle` in both Cycles 0 and 10).
+Command: `INFER_TUNING_PROFILE=none ./target/release/infer-tools bench-kernels --iters 40 --warmup 16 --json` (`uncontended_idle` in both Cycles 0 and 10).
 
 | Kernel Benchmark | Cycle 0 (`BM-000`) | Cycle 10 (`BM-010`) | Pre-OPT-10 (`BM-010-PRE`) | Change vs Cycle 0 (or C10-pre) | Driving Optimization |
 |---|---:|---:|---:|---|---|

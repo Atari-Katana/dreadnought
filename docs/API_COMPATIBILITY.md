@@ -1,6 +1,6 @@
 # API Compatibility & Client Integration
 
-Both `infernix-serve` and `infernix-launcher` expose OpenAI- and Anthropic-compatible routes under `/v1` and `/v1/v1` (to handle clients whose configured base URL already includes `/v1`).
+Both `infer-serve` and `infer-launcher` expose OpenAI- and Anthropic-compatible routes under `/v1` and `/v1/v1` (to handle clients whose configured base URL already includes `/v1`).
 
 ## OpenAI Compatibility
 

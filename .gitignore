@@ -1,14 +1,14 @@
 # Rust build artifacts & WebUI node_modules/dist
 /target/
 **/node_modules/
-apps/infernix-launcher/web/dist/
+apps/infer-launcher/web/dist/
 **/*.rs.bk
 *.pdb
 *.tmp
 
 # Runtime state, databases, and sockets
 .dreadnought-state/
-.infernix-state/
+.infer-state/
 *.redb
 *.sock
 
@@ -16,6 +16,7 @@ apps/infernix-launcher/web/dist/
 /models/
 *.gguf
 *.safetensors
+*.infer
 *.infernix
 *.ninfer
 *.ngram

@@ -697,24 +697,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "infernix"
+name = "infer"
 version = "0.1.0"
 dependencies = [
- "infernix-artifact",
- "infernix-core",
- "infernix-models",
- "infernix-product",
- "infernix-runtime",
- "infernix-text",
+ "infer-artifact",
+ "infer-core",
+ "infer-models",
+ "infer-product",
+ "infer-runtime",
+ "infer-text",
  "serde_json",
 ]
 
 [[package]]
-name = "infernix-artifact"
+name = "infer-artifact"
 version = "0.1.0"
 dependencies = [
  "half",
- "infernix-core",
+ "infer-core",
  "regex",
  "serde",
  "serde_json",
@@ -722,20 +722,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "infernix-autotune"
+name = "infer-autotune"
 version = "0.1.0"
 dependencies = [
  "half",
- "infernix-artifact",
- "infernix-core",
- "infernix-launcher-core",
- "infernix-media",
- "infernix-models",
- "infernix-ops",
- "infernix-product",
- "infernix-runtime",
- "infernix-serving",
- "infernix-text",
+ "infer-artifact",
+ "infer-core",
+ "infer-launcher-core",
+ "infer-media",
+ "infer-models",
+ "infer-ops",
+ "infer-product",
+ "infer-runtime",
+ "infer-serving",
+ "infer-text",
  "serde",
  "serde_json",
  "sha2",
@@ -744,21 +744,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "infernix-certify"
+name = "infer-certify"
 version = "0.1.0"
 dependencies = [
- "infernix-artifact",
- "infernix-core",
- "infernix-models",
- "infernix-product",
- "infernix-runtime",
- "infernix-text",
+ "infer-artifact",
+ "infer-core",
+ "infer-models",
+ "infer-product",
+ "infer-runtime",
+ "infer-text",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "infernix-core"
+name = "infer-core"
 version = "0.1.0"
 dependencies = [
  "half",
@@ -773,28 +773,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "infernix-launcher"
+name = "infer-launcher"
 version = "0.1.0"
 dependencies = [
  "half",
- "infernix-artifact",
- "infernix-core",
- "infernix-launcher-core",
+ "infer-artifact",
+ "infer-core",
+ "infer-launcher-core",
  "reqwest",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "infernix-launcher-core"
+name = "infer-launcher-core"
 version = "0.1.0"
 dependencies = [
  "axum",
  "futures-core",
  "hex",
- "infernix-artifact",
- "infernix-core",
- "infernix-product",
+ "infer-artifact",
+ "infer-core",
+ "infer-product",
  "libc",
  "reqwest",
  "serde",
@@ -806,13 +806,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "infernix-media"
+name = "infer-media"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "image",
- "infernix-core",
+ "infer-core",
  "libloading",
  "parking_lot",
  "reqwest",
@@ -823,64 +823,64 @@ dependencies = [
 ]
 
 [[package]]
-name = "infernix-models"
+name = "infer-models"
 version = "0.1.0"
 dependencies = [
  "half",
- "infernix-artifact",
- "infernix-core",
- "infernix-media",
- "infernix-ops",
- "infernix-text",
+ "infer-artifact",
+ "infer-core",
+ "infer-media",
+ "infer-ops",
+ "infer-text",
  "serde",
  "serde_json",
  "thiserror",
 ]
 
 [[package]]
-name = "infernix-ops"
+name = "infer-ops"
 version = "0.1.0"
 dependencies = [
  "half",
- "infernix-core",
+ "infer-core",
  "parking_lot",
  "thiserror",
 ]
 
 [[package]]
-name = "infernix-perplexity"
+name = "infer-perplexity"
 version = "0.1.0"
 dependencies = [
- "infernix-artifact",
- "infernix-core",
- "infernix-models",
- "infernix-product",
- "infernix-runtime",
- "infernix-text",
+ "infer-artifact",
+ "infer-core",
+ "infer-models",
+ "infer-product",
+ "infer-runtime",
+ "infer-text",
  "serde_json",
 ]
 
 [[package]]
-name = "infernix-product"
+name = "infer-product"
 version = "0.1.0"
 dependencies = [
- "infernix-core",
- "infernix-models",
- "infernix-runtime",
+ "infer-core",
+ "infer-models",
+ "infer-runtime",
  "thiserror",
  "toml",
 ]
 
 [[package]]
-name = "infernix-runtime"
+name = "infer-runtime"
 version = "0.1.0"
 dependencies = [
  "half",
- "infernix-artifact",
- "infernix-core",
- "infernix-models",
- "infernix-ops",
- "infernix-text",
+ "infer-artifact",
+ "infer-core",
+ "infer-models",
+ "infer-ops",
+ "infer-text",
  "serde",
  "serde_json",
  "thiserror",
@@ -888,30 +888,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "infernix-serve"
+name = "infer-serve"
 version = "0.1.0"
 dependencies = [
- "infernix-product",
- "infernix-runtime",
- "infernix-serving",
+ "infer-product",
+ "infer-runtime",
+ "infer-serving",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "infernix-serving"
+name = "infer-serving"
 version = "0.1.0"
 dependencies = [
  "axum",
  "futures-core",
  "half",
- "infernix-artifact",
- "infernix-core",
- "infernix-media",
- "infernix-models",
- "infernix-product",
- "infernix-runtime",
- "infernix-text",
+ "infer-artifact",
+ "infer-core",
+ "infer-media",
+ "infer-models",
+ "infer-product",
+ "infer-runtime",
+ "infer-text",
  "serde",
  "serde_json",
  "thiserror",
@@ -920,11 +920,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "infernix-text"
+name = "infer-text"
 version = "0.1.0"
 dependencies = [
  "fancy-regex",
- "infernix-core",
+ "infer-core",
  "minijinja",
  "parking_lot",
  "serde",
@@ -934,19 +934,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "infernix-tools"
+name = "infer-tools"
 version = "0.1.0"
 dependencies = [
  "half",
  "hex",
- "infernix-artifact",
- "infernix-autotune",
- "infernix-core",
- "infernix-models",
- "infernix-ops",
- "infernix-product",
- "infernix-runtime",
- "infernix-text",
+ "infer-artifact",
+ "infer-autotune",
+ "infer-core",
+ "infer-models",
+ "infer-ops",
+ "infer-product",
+ "infer-runtime",
+ "infer-text",
  "serde_json",
  "sha2",
 ]

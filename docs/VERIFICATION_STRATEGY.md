@@ -1,4 +1,4 @@
-# Infernix Verification Strategy
+# Infer Verification Strategy
 
 This strategy implements Phase 11 (Continuous Correctness & Robustness Audits) and Phase 12 (Multi-Tier Testing) against `Wallawalla47/Infernix` (`262596f`).
 
@@ -29,7 +29,7 @@ Per `docs/maintainer/op-development.md` and `docs/maintainer/lossless-route.md`,
 
 ## 3. Binary Artifact & Adapter Compatibility Tests
 
-- **v3 Container Parser & Sharding**: Construct valid single-file and multi-part `.infernix` / `.ninfer` fixtures (including objects spanning 4096-aligned shard boundaries, `parts` bindings, companion `dflash2` targets, standalone `dspine` artifacts) and verify bit-identical materialization.
+- **v3 Container Parser & Sharding**: Construct valid single-file and multi-part `.infer` / `.ninfer` fixtures (including objects spanning 4096-aligned shard boundaries, `parts` bindings, companion `dflash2` targets, standalone `dspine` artifacts) and verify bit-identical materialization.
 - **Malformed & Adversarial Inputs**: Truncated headers, bad magics, mismatched `artifact_id`, overlapping object ranges, path traversal in `files[].path` (`../`, `/`, `\`, `C:part`), out-of-bounds `Part` ranges, unknown encodings, NaN scales in NVFP4/MXFP8.
 - **PEFT LoRA, Loop & Ablate Sidecars**: Test `safetensors` parser, `rsLoRA`, rank > 128 rejections, `ablate-direction-v3` loading and gate scoring.
 
@@ -48,12 +48,12 @@ Per `docs/maintainer/op-development.md` and `docs/maintainer/lossless-route.md`,
 - **Text**: Tokenizer parity against Hugging Face `tokenizer.json` for Qwen3.5, Qwen4 (`ignore_merges`), and Inkling 2; Jinja2 rendering + role lowering vs Python `jinja2` oracle; GBNF/Regex/JSON Schema FSM token masking & dead-end handling.
 - **Media**: JPEG (matching Pillow output), PNG, FFmpeg video frame extraction, PDFium (when installed), single-flight cache deduplication, and media budget limits.
 - **Serving HTTP Loopback**: Full request/response & SSE streaming tests for `/v1/chat/completions`, `/v1/responses` (`input_tokens`, `GET`/`DELETE`/`input_items`, WebSocket `426`), `/v1/messages` (`count_tokens`, tool search), `/v1/decide`, `/v1/score`, `/v1/models`, `/health`, `/metrics`, `/monitor`, `/slots`, `/v1/v1/...` prefix, bearer auth, tool-loop guard, and client-specific options (Claude Code, Codex, Zed, Copilot).
-- **CLI & Launcher**: Option parsing parity (`--config` TOML + CLI precedence, `--plan` exit codes `0`/`1`/`3`), child `infernix-serve` spawn/stop/watchdog/death-with-parent tests, proxy model switching, HF download resume/SHA-256 verification, and WebUI TypeScript/build checks.
+- **CLI & Launcher**: Option parsing parity (`--config` TOML + CLI precedence, `--plan` exit codes `0`/`1`/`3`), child `infer-serve` spawn/stop/watchdog/death-with-parent tests, proxy model switching, HF download resume/SHA-256 verification, and WebUI TypeScript/build checks.
 
 ---
 
 ## 6. Real-Model & Comparative Performance Protocol
 
-- Run end-to-end inference, perplexity (`infernix-perplexity`), and certification (`infernix-certify`) on real v3 `.infernix`/`.ninfer` artifacts that fit within the local host's 16 GiB VRAM / 31 GiB RAM (or CPU/SSD offloaded tiers where supported).
+- Run end-to-end inference, perplexity (`infer-perplexity`), and certification (`infer-certify`) on real v3 `.infer`/`.ninfer` artifacts that fit within the local host's 16 GiB VRAM / 31 GiB RAM (or CPU/SSD offloaded tiers where supported).
 - Measure TTFT, prefill tok/s, decode tok/s (C=1..8), prefix-cache hit latency, and VRAM/RAM usage against the C++ reference on identical hardware, artifacts, and options, documenting both gains and regressions.
 - Any model too large for the local 16 GiB VRAM RTX 5060 Ti without host/SSD offload will be explicitly reported as hardware-capacity-bound rather than mocked or simulated.

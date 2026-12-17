@@ -1,6 +1,6 @@
 # Model Support
 
-All supported model families and neural speculative drafters are implemented in `crates/infernix-models` and executed on GPU via `crates/infernix-ops` and `crates/infernix-runtime`.
+All supported model families and neural speculative drafters are implemented in `crates/infer-models` and executed on GPU via `crates/infer-ops` and `crates/infer-runtime`.
 
 ## Supported Target Architectures
 
@@ -28,7 +28,7 @@ All supported model families and neural speculative drafters are implemented in 
 
 - **PEFT LoRA Adapters**: Safetensors LoRA rank projection (`lora_a`/`lora_b`, alpha scaling, rsLoRA, `rank_pattern`/`alpha_pattern`) verified numerically on GPU (`ops_adapters_and_mix`, model adapter tests).
 - **Ablation Sidecars (`ablate-direction-v3`)**: Per-layer directional ablation vectors with static or dynamic per-request toggle (`apply_ablate`).
-- **Vision Preprocessing & Projection**: Image decode/resize/patchify (`infernix-media`) and vision patch embedding merge (`vision.rs`).
+- **Vision Preprocessing & Projection**: Image decode/resize/patchify (`infer-media`) and vision patch embedding merge (`vision.rs`).
 - **Expert Offloading & Striping**: Host LFRU expert frame cache (`expert_offload.rs`, `expert_frames.rs`) for wide MoE models exceeding GPU VRAM.
 
 Note: All neural forward and drafter tests to date use deterministically synthesized v3 artifacts matching the exact tensor geometries and config schemas; testing against multi-GB HuggingFace checkpoints is documented in [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).

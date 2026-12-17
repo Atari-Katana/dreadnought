@@ -1,0 +1,19 @@
+[package]
+name = "infer-certify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+infer-core = { workspace = true }
+infer-artifact = { workspace = true }
+infer-text = { workspace = true }
+infer-models = { workspace = true }
+infer-runtime = { workspace = true }
+infer-product = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

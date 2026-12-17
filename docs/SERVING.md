@@ -1,23 +1,23 @@
-# HTTP Serving Guide (`infernix-serve`)
+# HTTP Serving Guide (`infer-serve`)
 
-`infernix-serve` embeds `infernix_serving`'s Axum router backed by a multi-lane `Engine`.
+`infer-serve` embeds `infer_serving`'s Axum router backed by a multi-lane `Engine`.
 
 ## Hardware Sizing (`--plan`)
 
 Before loading multi-gigabyte checkpoints, inspect predicted VRAM/RAM budgets without allocating weights:
 
 ```bash
-infernix-serve model.infernix --kv-capacity auto --plan -
+infer-serve model.infer --kv-capacity auto --plan -
 ```
 
 Exit code `0` means `fits: true`; exit code `2` indicates requested KV/context exceeds VRAM or `max_position_embeddings`.
 
 ## Configuration Precedence (`[serve]`)
 
-A shared TOML config file supports top-level keys alongside `[cli]` and `[serve]` tables. `[cli]` options are ignored by `infernix-serve`, and CLI flags always override TOML values:
+A shared TOML config file supports top-level keys alongside `[cli]` and `[serve]` tables. `[cli]` options are ignored by `infer-serve`, and CLI flags always override TOML values:
 
 ```toml
-model = "/models/qwen3.5.infernix"
+model = "/models/qwen3.5.infer"
 kv_dtype = "fp8"
 
 [serve]
@@ -32,7 +32,7 @@ prefix_reuse = "on"
 | Route | Auth Required | Behavior |
 |---|---|---|
 | `GET /health` | No | Server & engine liveness JSON |
-| `GET /metrics` (`?format=json`) | No | Prometheus text (`infernix_requests_completed_total`, etc.) or JSON |
+| `GET /metrics` (`?format=json`) | No | Prometheus text (`infer_requests_completed_total`, etc.) or JSON |
 | `GET /monitor` | If `--api-key` set | Active slots & runtime stats |
 | `GET /slots` (`?fail_on_no_slot=1`) | If `--api-key` set | Per-lane slot status array |
 | `GET /v1/models`, `/v1/models/{id}` | If `--api-key` set | Served model metadata (Note: all `/v1/*` routes are also mirrored under `/v1/v1/*`; `/v1/models` includes `max_model_len` & `architecture`) |

@@ -251,28 +251,22 @@ def stage_launch(
     base_url = f"http://{format_url_host(args.host)}:{port}"
     probe_base = f"http://{probe_url_host(args.host)}:{port}"
     if args.serve:
-        exe = str(target_dir / "infernix-serve")
+        exe = str(target_dir / "infer-serve")
         if args.serve == "__DEFAULT__":
-            env_def = os.environ.get("INFERNIX_DEFAULT_MODEL", "").strip()
+            def_names = ("Qwen3.5-9B-nvfp4.infer", "Qwen3.5-9B-nvfp4.infernix")
+            env_def = os.environ.get("INFER_DEFAULT_MODEL", "").strip()
             if env_def and env_def.lower() != "none":
                 default_art = resolve_user_path(env_def, caller_cwd, ROOT)
             else:
-                def_name = "Qwen3.5-9B-nvfp4.infernix"
                 def_sub = "Qwen3.5-9B"
                 home = pathlib.Path.home()
-                cands = [
-                    ROOT / "models" / def_name,
-                    ROOT / "models" / def_sub / def_name,
-                    home / "models" / def_name,
-                    home / "models" / def_sub / def_name,
-                    home / ".infernix-launcher" / "models" / def_name,
-                    home / ".infernix-launcher" / "models" / def_sub / def_name,
-                ]
-                default_art = next((c for c in cands if c.is_file()), home / "models" / def_name)
+                roots = (ROOT / "models", home / "models", home / ".infer-launcher" / "models")
+                cands = [p for r in roots for n in def_names for p in (r / n, r / def_sub / n)]
+                default_art = next((c for c in cands if c.is_file()), home / "models" / def_names[0])
             if not default_art.is_file():
                 raise RuntimeError(f"Default model artifact missing: {default_art}")
             cmd = [exe, str(default_art), "--host", args.host, "--port", str(port)]
-            if default_art.name == def_name:
+            if default_art.name in def_names:
                 for flag, val in (
                     ("--kv-dtype", "fp8"),
                     ("--max-context", "4096"),
@@ -282,18 +276,18 @@ def stage_launch(
                     if not has_cli_flag(extra, flag):
                         cmd.extend([flag, val])
             cmd.extend(extra)
-            target_lbl = f"infernix-serve ({default_art.name})"
+            target_lbl = f"infer-serve ({default_art.name})"
         else:
             serve_art = resolve_user_path(args.serve, caller_cwd, ROOT)
             if not serve_art.is_file():
                 raise RuntimeError(f"Model artifact not found: {serve_art}")
             cmd = [exe, str(serve_art), "--host", args.host, "--port", str(port), *extra]
-            target_lbl = f"infernix-serve ({serve_art.name})"
+            target_lbl = f"infer-serve ({serve_art.name})"
         probe_url = f"{probe_base}/health"
         routes = "/v1/chat/completions · /v1/responses · /v1/messages · /v1/decide"
     else:
-        exe = str(target_dir / "infernix-launcher")
-        cmd = [exe, "--host", args.host, "--port", str(port), "--serve", str(target_dir / "infernix-serve")]
+        exe = str(target_dir / "infer-launcher")
+        cmd = [exe, "--host", args.host, "--port", str(port), "--serve", str(target_dir / "infer-serve")]
         if args.no_browser:
             cmd.append("--no-browser")
         if args.data_dir:
@@ -301,7 +295,7 @@ def stage_launch(
         cmd.extend(extra)
         probe_url = f"{probe_base}/launcher/api/session"
         routes = "WebUI Dashboard · /launcher/api/* · /v1/* proxy"
-        target_lbl = "infernix-launcher supervisor"
+        target_lbl = "infer-launcher supervisor"
 
     model.active_title = "Starting Service & Waiting for Readiness"
     model.active_detail = f"Spawning {pathlib.Path(exe).name} on {base_url}..."
@@ -412,22 +406,22 @@ def stage_launch(
 def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     p = argparse.ArgumentParser(
         prog="./launch.sh",
-        description="Pretty Infernix launcher with live truecolor progress bars.",
+        description="Pretty Infer launcher with live truecolor progress bars.",
     )
     p.add_argument(
         "--serve",
         nargs="?",
         const="__DEFAULT__",
         metavar="MODEL",
-        help="Launch infernix-serve (defaults to Qwen3.5-9B) instead of infernix-launcher",
+        help="Launch infer-serve (defaults to Qwen3.5-9B) instead of infer-launcher",
     )
     p.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1)")
     p.add_argument("--port", type=int, help="Bind port (default: 1234 launcher, 1337 serve)")
     p.add_argument("--profile", choices=("release", "dev"), default="release", help="Cargo profile")
     p.add_argument("--rebuild", action="store_true", help="Force WebUI and Cargo rebuild")
     p.add_argument("--no-build", action="store_true", help="Skip WebUI and Cargo builds")
-    p.add_argument("--no-browser", action="store_true", help="Pass --no-browser to infernix-launcher")
-    p.add_argument("--data-dir", help="Pass --data-dir DIR to infernix-launcher")
+    p.add_argument("--no-browser", action="store_true", help="Pass --no-browser to infer-launcher")
+    p.add_argument("--data-dir", help="Pass --data-dir DIR to infer-launcher")
     p.add_argument("--check-only", action="store_true", help="Run Stages 1-4 checks and exit without serving")
     known, extra = p.parse_known_args(argv)
     if extra and extra[0] == "--":

@@ -2,7 +2,7 @@
 
 All benchmarks below were measured directly on release builds (`cargo build --release --workspace --bins`) on this workstation (`NVIDIA GeForce RTX 5060 Ti`, compute capability `sm_120a` / `12.0`, `16311 MiB` VRAM, CUDA `12.9` / `nvcc V12.9.86`, NVIDIA Driver `620.73.04`, host `GNU 16.2.1`, CMake `4.3.0`).
 
-## Live GPU Kernel & Bandwidth Measurements (`infernix-tools bench-gpu`)
+## Live GPU Kernel & Bandwidth Measurements (`infer-tools bench-gpu`)
 
 ### Device-to-Device HBM Bandwidth (`64 MiB`, `iters=30`)
 
@@ -10,7 +10,7 @@ All benchmarks below were measured directly on release builds (`cargo build --re
 
 ### BF16 `linear` Matmul (`M x 4096 @ 4096 x 4096^T`, `iters=30`)
 
-`infernix_ops::linear` (`crates/infernix-ops/src/linear.rs`) dispatches `linear_bf16_kernel` (`linear_row.cu`) for `M < 8` and the PTX Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` kernel `linear_bf16_tiled_kernel` (`linear_tiled.cu`, `BM=32, BN=64, BK=64`) for `M >= 8` on `sm_80+`.
+`infer_ops::linear` (`crates/infer-ops/src/linear.rs`) dispatches `linear_bf16_kernel` (`linear_row.cu`) for `M < 8` and the PTX Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` kernel `linear_bf16_tiled_kernel` (`linear_tiled.cu`, `BM=32, BN=64, BK=64`) for `M >= 8` on `sm_80+`.
 
 | `M` | Kernel Dispatched | Avg Latency | Effective Compute | Effective Bandwidth |
 |---|---|---|---|---|
@@ -27,9 +27,9 @@ All benchmarks below were measured directly on release builds (`cargo build --re
 
 ## End-to-End Inference (`SoftMaxRD/Qwen3.5-0.8B-Kurdish-Sorani`, RTX 5060 Ti)
 
-Pure native Rust `infernix-tools convert-safetensors` (`515` tensors + `5` resources, `1.60 GiB` `.infernix` v3) after enabling reusable `ForwardScratch`, fused `linear_add` (+ `linear_swiglu` on contiguous pairs), and live quantized KV kernels:
+Pure native Rust `infer-tools convert-safetensors` (`515` tensors + `5` resources, `1.60 GiB` `.infer` v3) after enabling reusable `ForwardScratch`, fused `linear_add` (+ `linear_swiglu` on contiguous pairs), and live quantized KV kernels:
 
-- **`infernix` (`--prompt "Hello" --max-new 32 --greedy`)**:
+- **`infer` (`--prompt "Hello" --max-new 32 --greedy`)**:
   - `bf16` (cold NVRTC JIT): `4.17 s` (`7.7 tok/s`); warmed `bf16`: `664.5 ms` (**`48.2 tok/s`**)
   - `fp8` (first quant KV JIT): `2.85 s` (`11.2 tok/s`)
   - `int8`: `360.9 ms` (**`88.7 tok/s`**) — bit-equivalent Python continuation to `bf16`
@@ -38,13 +38,13 @@ Pure native Rust `infernix-tools convert-safetensors` (`515` tensors + `5` resou
   - `k4v2`: `374.5 ms` (**`85.4 tok/s`**)
   - `k8v4`: `383.0 ms` (**`83.5 tok/s`**)
   - `vq2`: `386.5 ms` (**`82.8 tok/s`**)
-- **`infernix-perplexity` (`294` scored tokens, `--context 128 --stride 64`)**:
+- **`infer-perplexity` (`294` scored tokens, `--context 128 --stride 64`)**:
   - `--kv-dtype bf16`: `mean_nll=5.156098`, `perplexity=173.486111`, `1.59 s`
   - `--kv-dtype fp8`: `mean_nll=5.152322`, `perplexity=172.832342`, `1.37 s`
 
-## TTFT, Prefill, Decode TPS & Throughput (`Qwen/Qwen3.5-4B`, `infernix-tools bench-infer`)
+## TTFT, Prefill, Decode TPS & Throughput (`Qwen/Qwen3.5-4B`, `infer-tools bench-infer`)
 
-Measured on `NVIDIA GeForce RTX 5060 Ti` (`sm_120a`, 16 GiB VRAM) using `target/release/infernix-tools bench-infer` (`allow_prefix_reuse=false`, greedy `temp=0`, `ignore_eos=true`, explicit warmup `1` iteration) against natively converted `Qwen/Qwen3.5-4B` v3 artifacts (32 layers, `H=2560`, `IR=9216`, `head_dim=256`):
+Measured on `NVIDIA GeForce RTX 5060 Ti` (`sm_120a`, 16 GiB VRAM) using `target/release/infer-tools bench-infer` (`allow_prefix_reuse=false`, greedy `temp=0`, `ignore_eos=true`, explicit warmup `1` iteration) against natively converted `Qwen/Qwen3.5-4B` v3 artifacts (32 layers, `H=2560`, `IR=9216`, `head_dim=256`):
 
 | Variant | Weights | Prompt / New / Conc / KV | TTFT (ms) | Prefill (tok/s) | Decode TPS (tok/s/req) | TPOT (ms/tok) | Agg Output (tok/s) | Total E2E (tok/s) |
 |---|---|---|---|---|---|---|---|---|
@@ -63,9 +63,9 @@ Measured on `NVIDIA GeForce RTX 5060 Ti` (`sm_120a`, 16 GiB VRAM) using `target/
 | `nvfp4` | `3317 MiB` | `128 / 64 / 1 / fp8` | `5875.50` | `21.8` | `8.51` | `117.46` | `4.82` | `14.5` |
 | `nvfp4` | `3317 MiB` | `128 / 64 / 4 / fp8` | `14987.60` | `11.2` | `1.72` | `600.37` | `4.82` | `14.5` |
 
-*Conversion timings (`target/release/infernix-tools convert-safetensors` multi-threaded + binary-searched E4M3FN): `fp8` `31.04s`, `q4` `21.20s`, `nvfp4` `23.76s`.*
+*Conversion timings (`target/release/infer-tools convert-safetensors` multi-threaded + binary-searched E4M3FN): `fp8` `31.04s`, `q4` `21.20s`, `nvfp4` `23.76s`.*
 
-## Synthetic End-to-End Inference (`target/release/infernix`)
+## Synthetic End-to-End Inference (`target/release/infer`)
 
 - Model: Synthetic `Qwen3_5ForCausalLM` v3 (2 layers: 1x `linear_attention` GDN + 1x `full_attention`, `hidden_size=16`, `vocab_size=32`, BF16)
 - Prompt/Options: `--prompt "benchmark" --max-new 32 --greedy --max-context 256 --kv-capacity 256` (`prompt=9`, `cached=0`, `completion=32`, `finish=Length`)
@@ -76,6 +76,6 @@ Measured on `NVIDIA GeForce RTX 5060 Ti` (`sm_120a`, 16 GiB VRAM) using `target/
 
 Out-of-tree C++ reference build (`cmake -S <REF> -B /home/davidjackson/.cache/ref-cpp-build -G Ninja`) with user-space CUDA Toolkit `13.4.3` (`nvcc V13.4.92`), GCC `16.2.1`, and staged Fedora 44 `-devel` headers (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`, `libjpeg-turbo`, system `libcurl`) **succeeded cleanly**: `858/858` Ninja targets compiled with `0` warnings / `0` errors in `13:42.47` (`build id: 262596f`).
 
-1. **Pure-Rust `.infernix` interoperability with C++ `<REF>`**: Comparing Rust `model.infernix` (`515` tensors, `uses: 0`) against `<REF>` `tools.convert` `ref_model.infernix` (`253` objects, `363` bindings, `229` uses) showed all `183` unfused text bindings matched byte-for-byte, while C++ runtime planning requires `Use` directory records and fused parent tensors (`missing Use text/output_head@text/final_hidden`).
-2. **C++ `<REF>` architectural check on `Qwen3.5-0.8B` (`H=1024`)**: Even with `<REF>`'s own `ref_model.infernix`, C++ `infernix`, `infernix-perplexity`, and `infernix-certify` loaded `1.88 GiB` (`441–473 ms`, `3.96–4.25 GiB/s`) and aborted at frontend initialization (`error: text/layers/0: input projection: unsupported logical projection geometry`). `<REF>/src/ops/weight_input.cpp:172-203` hardcodes only three Qwen3.5 geometries (`H=5120` 27B, `H=2048` 35B-A3B, `H=3072` 122B-A10B), whereas the Rust runtime executes `H=1024` natively.
+1. **Pure-Rust `.infer` interoperability with C++ `<REF>`**: Comparing Rust `model.infer` (`515` tensors, `uses: 0`) against `<REF>` `tools.convert` `ref_model.infer` (`253` objects, `363` bindings, `229` uses) showed all `183` unfused text bindings matched byte-for-byte, while C++ runtime planning requires `Use` directory records and fused parent tensors (`missing Use text/output_head@text/final_hidden`).
+2. **C++ `<REF>` architectural check on `Qwen3.5-0.8B` (`H=1024`)**: Even with `<REF>`'s own `ref_model.infer`, C++ `infer`, `infer-perplexity`, and `infer-certify` loaded `1.88 GiB` (`441–473 ms`, `3.96–4.25 GiB/s`) and aborted at frontend initialization (`error: text/layers/0: input projection: unsupported logical projection geometry`). `<REF>/src/ops/weight_input.cpp:172-203` hardcodes only three Qwen3.5 geometries (`H=5120` 27B, `H=2048` 35B-A3B, `H=3072` 122B-A10B), whereas the Rust runtime executes `H=1024` natively.
 3. **Multi-GB checkpoints (`27B`/`35B-A3B`)**: Side-by-side C++ vs. Rust timing at `H=2048`/`5120` was not measured because no multi-GB checkpoints are staged locally.
