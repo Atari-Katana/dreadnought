@@ -1,4 +1,4 @@
-//! First-run default model seeding (`Qwen3.6-27B`) for `infernix-launcher`.
+//! First-run default model seeding (`Qwen3.5-9B`) for `infernix-launcher`.
 
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use crate::state::LauncherApp;
 use crate::store::now_ms;
 
 /// Seeds `model_dirs`, `model_configs`, `default_model`, and `autoload` on an unconfigured store
-/// when the default `Qwen3.6-27B-nvfp4.infernix` artifact is present on disk.
+/// when the default `Qwen3.5-9B-nvfp4.infernix` artifact is present on disk.
 pub fn seed_default_model_if_unconfigured(app: &LauncherApp) -> bool {
     let Some(model_path) = resolve_default_model_path() else {
         return false;
@@ -47,7 +47,7 @@ pub fn seed_default_model_from_path(app: &LauncherApp, model_path: &Path) -> boo
             || canon_target
                 .as_ref()
                 .is_some_and(|ct| std::fs::canonicalize(ap).ok().as_ref() == Some(ct))
-            || a.name.eq_ignore_ascii_case("Qwen3.6-27B-nvfp4")
+            || a.name.eq_ignore_ascii_case("Qwen3.5-9B-nvfp4")
     });
 
     let Some(art) = matched else {

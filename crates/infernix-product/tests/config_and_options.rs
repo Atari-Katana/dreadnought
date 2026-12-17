@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use infernix_core::kv_format::KvCacheStorage;
 use infernix_product::cli_options::parse_cli_options;
 use infernix_product::config_file::{describe_config, redact_option_values};
-use infernix_product::default_model::{DEFAULT_MODEL_FILENAME, resolve_default_model_path_with};
+use infernix_product::default_model::{
+    DEFAULT_MODEL_FILENAME, DEFAULT_MODEL_SUBDIR, resolve_default_model_path_with,
+};
 use infernix_product::logging::{
     colourize, format_pretty_bytes, format_pretty_duration, format_pretty_percent,
     format_pretty_rate,
@@ -139,11 +141,14 @@ fn default_model_resolution_precedence_and_omitted_arg_fallback() {
 
     let cwd_model = cwd.join("models").join(DEFAULT_MODEL_FILENAME);
     let exe_model = exe_parent.join("models").join(DEFAULT_MODEL_FILENAME);
-    let home_model = home
+    let home_nested_dir = home.join("models").join(DEFAULT_MODEL_SUBDIR);
+    let home_models_file = home_nested_dir.join(DEFAULT_MODEL_FILENAME);
+    let launcher_model = home
         .join(".infernix-launcher/models")
         .join(DEFAULT_MODEL_FILENAME);
     let exe_bin = exe_parent.join("target/release/infernix");
-    fs::write(&home_model, b"home").unwrap();
+    fs::create_dir_all(&home_nested_dir).unwrap();
+    fs::write(&launcher_model, b"launcher").unwrap();
 
     // Disable with "none" or empty env override.
     assert_eq!(
@@ -164,10 +169,15 @@ fn default_model_resolution_precedence_and_omitted_arg_fallback() {
         ),
         Some("/tmp/custom.infernix".into())
     );
-    // Fallback chain: home -> exe ancestor -> cwd.
+    // Fallback chain: ~/.infernix-launcher/models -> ~/models -> exe ancestor -> cwd.
     assert_eq!(
         resolve_default_model_path_with(None, Some(&cwd), Some(&exe_bin), Some(&home)),
-        Some(home_model)
+        Some(launcher_model)
+    );
+    fs::write(&home_models_file, b"home_models").unwrap();
+    assert_eq!(
+        resolve_default_model_path_with(None, Some(&cwd), Some(&exe_bin), Some(&home)),
+        Some(home_models_file)
     );
     fs::write(&exe_model, b"exe").unwrap();
     assert_eq!(

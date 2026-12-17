@@ -295,14 +295,14 @@ fn qwen36_default_catalog_family_and_first_run_seeding() {
     use serde_json::{Map, json};
 
     let cat = builtin_catalog();
-    assert_eq!(cat[0].id, "qwen3.6-27b");
-    assert_eq!(cat[0].repo, "Qwen/Qwen3.6-27B");
+    assert_eq!(cat[0].id, "qwen3.5-9b");
+    assert_eq!(cat[0].repo, "Qwen/Qwen3.5-9B");
 
-    let dir = tmp_dir("q36seed");
+    let dir = tmp_dir("q35_9b_seed");
     let models_dir = dir.join("models");
     let data_dir = dir.join("data");
     fs::create_dir_all(&models_dir).unwrap();
-    let art_path = models_dir.join("Qwen3.6-27B-nvfp4.infernix");
+    let art_path = models_dir.join("Qwen3.5-9B-nvfp4.infernix");
 
     let mut components = Map::new();
     components.insert(
@@ -341,7 +341,7 @@ fn qwen36_default_catalog_family_and_first_run_seeding() {
     w.finish().unwrap();
 
     let scanned = inspect_infernix_file(&art_path).unwrap();
-    assert_eq!(scanned.family, "qwen3.6-27b");
+    assert_eq!(scanned.family, "qwen3.5");
 
     let app = LauncherApp::open(
         LauncherOptions {
@@ -364,13 +364,13 @@ fn qwen36_default_catalog_family_and_first_run_seeding() {
     let st = app.store.lock().unwrap();
     assert_eq!(
         st.config.settings.default_model.as_deref(),
-        Some("Qwen3.6-27B")
+        Some("Qwen3.5-9B")
     );
     assert!(st.config.settings.autoload);
     assert_eq!(st.config.settings.model_dirs.len(), 1);
     assert_eq!(
         st.config.model_configs[0].alias.as_deref(),
-        Some("Qwen3.6-27B")
+        Some("Qwen3.5-9B")
     );
     assert!(
         st.config.model_configs[0]

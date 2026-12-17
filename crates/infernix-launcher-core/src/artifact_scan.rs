@@ -227,6 +227,9 @@ pub fn inspect_infernix_file(path: &Path) -> Option<ArtifactEntry> {
 
 fn infer_family(arch: Option<&str>, name: &str) -> String {
     let lower = name.to_ascii_lowercase();
+    if lower.contains("qwen3.8") {
+        return "qwen3.8-27b".into();
+    }
     if lower.contains("qwen3.6") {
         if lower.contains("27b") {
             return "qwen3.6-27b".into();

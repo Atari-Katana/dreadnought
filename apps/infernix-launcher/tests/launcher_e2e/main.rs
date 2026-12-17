@@ -321,7 +321,7 @@ async fn launcher_autoloads_default_model_on_startup() {
     let models_dir = tmp.join("models");
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&models_dir).unwrap();
-    let model_path = models_dir.join("Qwen3.6-27B-nvfp4.infernix");
+    let model_path = models_dir.join("Qwen3.5-9B-nvfp4.infernix");
     write_q35_artifact(&model_path);
 
     let app = LauncherApp::open(
@@ -364,7 +364,7 @@ async fn launcher_autoloads_default_model_on_startup() {
             .unwrap();
         if inst["status"] == "ready" {
             ready = true;
-            assert_eq!(inst["model_name"], "Qwen3.6-27B-nvfp4");
+            assert_eq!(inst["model_name"], "Qwen3.5-9B-nvfp4");
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

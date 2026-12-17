@@ -31,6 +31,7 @@ pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
 pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
 
 pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
 pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
@@ -92,6 +93,9 @@ pub type FnCuMemGetInfoV2 = unsafe extern "C" fn(*mut usize, *mut usize) -> CUre
 pub type FnCuMemAllocV2 = unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult;
 pub type FnCuMemFreeV2 = unsafe extern "C" fn(CUdeviceptr) -> CUresult;
 pub type FnCuMemAllocHostV2 = unsafe extern "C" fn(*mut *mut c_void, usize) -> CUresult;
+pub type FnCuMemHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult;
+pub type FnCuMemHostGetDevicePointerV2 =
+    unsafe extern "C" fn(*mut CUdeviceptr, *mut c_void, c_uint) -> CUresult;
 pub type FnCuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> CUresult;
 pub type FnCuMemcpyHtoDV2 = unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult;
 pub type FnCuMemcpyDtoHV2 = unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult;

@@ -14,6 +14,57 @@ use crate::error::{ModelError, ModelResult};
 use crate::forward_scratch::ForwardScratch;
 use crate::weights_loader::{DeviceWeight, DeviceWeightBacking};
 
+/// Prefixes belonging to non-text / auxiliary components skipped when loading text-only models.
+pub const NON_TEXT_SKIP_PREFIXES: &[&str] = &[
+    "mtp/",
+    "dflash2/",
+    "dspark/",
+    "dspine/",
+    "drafter/",
+    "proposal/",
+];
+
+/// Returns binding prefixes to skip during text weight loading.
+pub fn text_skip_prefixes(load_vision: bool) -> Vec<&'static str> {
+    let mut out = NON_TEXT_SKIP_PREFIXES.to_vec();
+    if !load_vision {
+        out.push("vision/");
+    }
+    out
+}
+
+/// Computes per-object skip mask using both direct object ID prefixes and `dir.bindings`.
+/// An object is skipped if its own ID starts with a skipped prefix, or if at least one binding
+/// references it and every binding referencing it starts with a skipped prefix.
+pub fn object_skip_mask(dir: &Directory, skip_prefixes: &[&str]) -> Vec<bool> {
+    let n = dir.objects.len();
+    if skip_prefixes.is_empty() {
+        return vec![false; n];
+    }
+    let mut bound_total = vec![0u32; n];
+    let mut bound_skipped = vec![0u32; n];
+    for (name, binding) in &dir.bindings {
+        let is_skip = skip_prefixes.iter().any(|p| name.starts_with(p));
+        for part in &binding.parts {
+            let oi = part.object.0;
+            if oi < n {
+                bound_total[oi] = bound_total[oi].saturating_add(1);
+                if is_skip {
+                    bound_skipped[oi] = bound_skipped[oi].saturating_add(1);
+                }
+            }
+        }
+    }
+    dir.objects
+        .iter()
+        .enumerate()
+        .map(|(idx, obj)| {
+            skip_prefixes.iter().any(|p| obj.id().starts_with(p))
+                || (bound_total[idx] > 0 && bound_total[idx] == bound_skipped[idx])
+        })
+        .collect()
+}
+
 /// Summary of tensor memory placement across GPU device VRAM and host RAM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WeightPlacementPlan {
@@ -22,9 +73,10 @@ pub struct WeightPlacementPlan {
     pub skipped_vision_bytes: u64,
     pub host_embedding: bool,
     pub embed_object_id: Option<String>,
+    pub host_mapped_ids: Vec<String>,
 }
 
-/// Plans which tensor objects stay on GPU vs host RAM (and skipped `vision/*` objects).
+/// Plans which tensor objects stay on GPU vs host RAM (and skipped auxiliary/vision objects).
 pub fn plan_text_weight_placement(
     dir: &Directory,
     device_free: u64,
@@ -57,17 +109,32 @@ pub fn plan_text_weight_placement(
     });
     let embed_obj_idx = embed_match.as_ref().map(|(idx, _)| *idx);
     let embed_object_id = embed_match.map(|(_, id)| id);
+    let output_head_idx = dir
+        .bindings
+        .get("text/output_head")
+        .or_else(|| dir.bindings.get("text/lm_head"))
+        .and_then(|b| (b.parts.len() == 1).then_some(b.parts[0].object.0));
+
+    let skip_mask = object_skip_mask(dir, &text_skip_prefixes(load_vision));
+    let vision_mask = if load_vision {
+        vec![false; dir.objects.len()]
+    } else {
+        object_skip_mask(dir, &["vision/"])
+    };
 
     let mut embed_bytes = 0u64;
     let mut skipped_vision_bytes = 0u64;
     let mut other_device_bytes = 0u64;
+    let mut spill_candidates: Vec<(bool, u64, usize, String)> = Vec::new();
 
     for (idx, obj) in dir.objects.iter().enumerate() {
         let Some(t) = obj.as_tensor() else {
             continue;
         };
-        if !load_vision && t.id.starts_with("vision/") {
-            skipped_vision_bytes = skipped_vision_bytes.saturating_add(t.bytes);
+        if skip_mask[idx] {
+            if !load_vision && vision_mask[idx] {
+                skipped_vision_bytes = skipped_vision_bytes.saturating_add(t.bytes);
+            }
             continue;
         }
         if embed_obj_idx == Some(idx) {
@@ -75,6 +142,10 @@ pub fn plan_text_weight_placement(
             continue;
         }
         other_device_bytes = other_device_bytes.saturating_add(t.bytes);
+        if t.shape.len() == 2 {
+            let is_head = output_head_idx == Some(idx);
+            spill_candidates.push((is_head, t.bytes, idx, t.id.clone()));
+        }
     }
 
     let models = &active_tuning().models;
@@ -87,14 +158,31 @@ pub fn plan_text_weight_placement(
             .saturating_add(embed_bytes)
             .saturating_add(models.vram_embed_headroom_bytes)
             > device_free
-            && other_device_bytes < device_free
     };
 
-    let (device_bytes, host_bytes) = if host_embedding {
+    let (mut device_bytes, mut host_bytes) = if host_embedding {
         (other_device_bytes, embed_bytes)
     } else {
         (other_device_bytes.saturating_add(embed_bytes), 0)
     };
+
+    let mut host_mapped_ids = Vec::new();
+    let vram_target = device_free.saturating_sub(models.vram_embed_headroom_bytes);
+    if device_free > models.vram_embed_headroom_bytes && device_bytes > vram_target {
+        spill_candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        for (_, bytes, _, id) in spill_candidates {
+            if device_bytes <= vram_target {
+                break;
+            }
+            device_bytes = device_bytes.saturating_sub(bytes);
+            host_bytes = host_bytes.saturating_add(bytes);
+            host_mapped_ids.push(id);
+        }
+    }
 
     WeightPlacementPlan {
         device_bytes,
@@ -106,6 +194,7 @@ pub fn plan_text_weight_placement(
         } else {
             None
         },
+        host_mapped_ids,
     }
 }
 

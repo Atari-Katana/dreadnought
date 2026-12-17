@@ -171,6 +171,7 @@ impl Engine {
                         skipped_vision_bytes: 0,
                         host_embedding: false,
                         embed_object_id: None,
+                        host_mapped_ids: Vec::new(),
                     },
                     4 << 20,
                     0,

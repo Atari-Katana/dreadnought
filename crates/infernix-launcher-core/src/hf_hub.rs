@@ -16,18 +16,18 @@ pub struct CatalogEntry {
 pub fn builtin_catalog() -> Vec<CatalogEntry> {
     vec![
         CatalogEntry {
-            id: "qwen3.6-27b",
-            title: "Qwen 3.6 27B",
-            repo: "Qwen/Qwen3.6-27B",
-            family: "qwen3.6-27b",
-            summary: "Default 27B hybrid Gated DeltaNet + attention model (.infernix v3 NVFP4)",
-        },
-        CatalogEntry {
             id: "qwen3.5-9b",
             title: "Qwen 3.5 9B",
-            repo: "Wallawalla47/Qwen3.5-9B-Infernix",
+            repo: "Qwen/Qwen3.5-9B",
             family: "qwen3.5",
-            summary: "Hybrid Gated DeltaNet + attention dense checkpoint (.infernix v3)",
+            summary: "Default 9B hybrid Gated DeltaNet + attention model (.infernix v3 NVFP4, fits fully in 16 GiB VRAM)",
+        },
+        CatalogEntry {
+            id: "qwen3.8-27b",
+            title: "Qwen 3.8 27B (NVFP4 QAD Exact)",
+            repo: "wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact",
+            family: "qwen3.8-27b",
+            summary: "27B hybrid Gated DeltaNet + attention model (.infernix v3 NVFP4 QAD + MTP/DFlash2)",
         },
         CatalogEntry {
             id: "qwen3.5-27b",

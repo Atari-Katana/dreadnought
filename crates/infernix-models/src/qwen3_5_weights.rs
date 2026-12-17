@@ -23,7 +23,7 @@ use crate::qwen3_5_config::{
     FfnConfig, MixerKind, Qwen3_5Config, TextConfig, parse_qwen3_5_config,
 };
 use crate::qwen3_5_graph::DecodeGraphState;
-use crate::weight_placement::plan_text_weight_placement;
+use crate::weight_placement::{plan_text_weight_placement, text_skip_prefixes};
 use crate::weights_loader::{ArtifactWeightStore, DeviceWeight};
 
 /// Active GPU sequence state across all Qwen3.5 FullAttention and GDN layers.
@@ -284,10 +284,22 @@ pub fn load_qwen3_5_bundle_from_reader(
         .map(|b| b.device_free)
         .unwrap_or(u64::MAX);
     let placement = plan_text_weight_placement(dir, vram_free, opts.vision, opts.embedding_host);
-    let skip: &[&str] = if opts.vision { &[] } else { &["vision/"] };
+    let skip = text_skip_prefixes(opts.vision);
     let host_id_storage = placement.embed_object_id.as_deref();
     let host_ids: Vec<&str> = host_id_storage.into_iter().collect();
-    let mut store = ArtifactWeightStore::load_with_options(ctx, reader, &[], skip, &host_ids)?;
+    let host_mapped_ids: Vec<&str> = placement
+        .host_mapped_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut store = ArtifactWeightStore::load_with_options(
+        ctx,
+        reader,
+        &[],
+        &skip,
+        &host_ids,
+        &host_mapped_ids,
+    )?;
     if let Some(lora_path) = &opts.lora {
         let lora = PeftLoraAdapter::load(lora_path)?;
         store.attach_peft_lora(ctx, &lora)?;

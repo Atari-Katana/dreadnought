@@ -5,7 +5,7 @@ use std::ptr;
 
 use super::device::CudaContext;
 use super::driver::CudaDriver;
-use super::ffi::CUdeviceptr;
+use super::ffi::{CU_MEMHOSTALLOC_DEVICEMAP, CUdeviceptr};
 use super::stream::CudaStream;
 use crate::error::{CoreError, CoreResult};
 
@@ -210,10 +210,11 @@ impl Drop for DeviceBuffer {
     }
 }
 
-/// Owns a page-locked host allocation (`cuMemAllocHost_v2`).
+/// Owns a page-locked host allocation (`cuMemAllocHost_v2` or mapped `cuMemHostAlloc`).
 pub struct PinnedHostBuffer {
     ptr: *mut u8,
     bytes: usize,
+    device_ptr: CUdeviceptr,
 }
 
 unsafe impl Send for PinnedHostBuffer {}
@@ -227,6 +228,7 @@ impl PinnedHostBuffer {
             return Ok(Self {
                 ptr: ptr::null_mut(),
                 bytes: 0,
+                device_ptr: 0,
             });
         }
         let drv = CudaDriver::global()?;
@@ -239,7 +241,42 @@ impl PinnedHostBuffer {
         Ok(Self {
             ptr: raw.cast::<u8>(),
             bytes,
+            device_ptr: 0,
         })
+    }
+
+    /// Allocates `bytes` of zero-copy device-mapped page-locked host memory (`CU_MEMHOSTALLOC_DEVICEMAP`).
+    pub fn alloc_mapped(ctx: &CudaContext, bytes: usize) -> CoreResult<Self> {
+        ctx.make_current()?;
+        if bytes == 0 {
+            return Ok(Self {
+                ptr: ptr::null_mut(),
+                bytes: 0,
+                device_ptr: 0,
+            });
+        }
+        let drv = CudaDriver::global()?;
+        let mut raw: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (drv.cu_mem_host_alloc)(&mut raw, bytes, CU_MEMHOSTALLOC_DEVICEMAP) };
+        drv.check(rc, "cuMemHostAlloc")?;
+        let mut dptr: CUdeviceptr = 0;
+        let rc_dp = unsafe { (drv.cu_mem_host_get_device_pointer)(&mut dptr, raw, 0) };
+        if let Err(err) = drv.check(rc_dp, "cuMemHostGetDevicePointer_v2") {
+            // SAFETY: `cuMemHostAlloc` succeeded and owns `raw`.
+            unsafe { (drv.cu_mem_free_host)(raw) };
+            return Err(err);
+        }
+        // SAFETY: `cuMemHostAlloc` returned a valid host allocation of `bytes`.
+        unsafe { ptr::write_bytes(raw.cast::<u8>(), 0, bytes) };
+        Ok(Self {
+            ptr: raw.cast::<u8>(),
+            bytes,
+            device_ptr: dptr,
+        })
+    }
+
+    pub fn device_ptr(&self) -> CUdeviceptr {
+        self.device_ptr
     }
 
     pub fn bytes(&self) -> usize {

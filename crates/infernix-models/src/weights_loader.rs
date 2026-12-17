@@ -15,7 +15,7 @@ use infernix_ops::adapters::{lora_add_bf16, slice_2d_bf16};
 use infernix_ops::linear::{LinearOutDType, linear};
 
 use crate::error::{ModelError, ModelResult};
-use crate::weight_placement::{map_peft_module_to_binding, peft_lora_to_bf16};
+use crate::weight_placement::{map_peft_module_to_binding, object_skip_mask, peft_lora_to_bf16};
 use crate::weights_stream::{GpuUploadJob, dtype_size_for_qtype, stream_upload_gpu_tensors};
 
 /// Backing device (or host-pinned) allocation for one `TensorObject`.
@@ -213,6 +213,17 @@ impl DeviceWeight {
     }
 }
 
+fn empty_loaded_obj(id: String, geom: WeightGeometry) -> LoadedTensorObject {
+    LoadedTensorObject {
+        id,
+        geom,
+        device_buf: None,
+        host_pinned: None,
+        raw_bytes: None,
+        host_bytes: None,
+    }
+}
+
 /// Owns all loaded GPU tensor allocations and binds logical model names against an artifact [`Directory`].
 pub struct ArtifactWeightStore {
     pub objects: Vec<LoadedTensorObject>,
@@ -226,62 +237,55 @@ impl ArtifactWeightStore {
         reader: &ArtifactReader,
         keep_host_bytes_for_prefix: &[&str],
     ) -> ModelResult<Self> {
-        Self::load_with_options(ctx, reader, keep_host_bytes_for_prefix, &[], &[])
+        Self::load_with_options(ctx, reader, keep_host_bytes_for_prefix, &[], &[], &[])
     }
 
-    /// Loads tensor objects onto GPU while optionally skipping `skip_prefixes` or keeping
-    /// `host_only_ids` in host RAM instead of allocating device VRAM.
+    /// Loads tensor objects onto GPU while skipping `skip_prefixes`, keeping `host_only_ids` in
+    /// host RAM, and placing `host_mapped_ids` in zero-copy device-mapped pinned host memory.
     pub fn load_with_options(
         ctx: &CudaContext,
         reader: &ArtifactReader,
         keep_host_bytes_for_prefix: &[&str],
         skip_prefixes: &[&str],
         host_only_ids: &[&str],
+        host_mapped_ids: &[&str],
     ) -> ModelResult<Self> {
         reader.prepare_sequential_read()?;
         let dir = reader.directory();
+        let skip_mask = object_skip_mask(dir, skip_prefixes);
         let mut objects = Vec::with_capacity(dir.objects.len());
         let mut gpu_jobs = Vec::with_capacity(dir.objects.len());
         for (idx, obj) in dir.objects.iter().enumerate() {
             let Some(tobj) = obj.as_tensor() else {
-                objects.push(LoadedTensorObject {
-                    id: obj.id().to_owned(),
-                    geom: weight_geometry(QType::Int32, QuantLayout::Contiguous, &[1])?,
-                    device_buf: None,
-                    host_pinned: None,
-                    raw_bytes: None,
-                    host_bytes: None,
-                });
+                let geom = weight_geometry(QType::Int32, QuantLayout::Contiguous, &[1])?;
+                objects.push(empty_loaded_obj(obj.id().to_owned(), geom));
                 continue;
             };
             let geom = describe_tensor(tobj)?;
-            if skip_prefixes.iter().any(|p| tobj.id.starts_with(p)) {
-                objects.push(LoadedTensorObject {
-                    id: tobj.id.clone(),
-                    geom,
-                    device_buf: None,
-                    host_pinned: None,
-                    raw_bytes: None,
-                    host_bytes: None,
-                });
+            if skip_mask[idx] {
+                objects.push(empty_loaded_obj(tobj.id.clone(), geom));
                 continue;
             }
             if host_only_ids.iter().any(|id| tobj.id == *id) {
                 let raw = reader.read_object(ObjectHandle(idx))?;
-                objects.push(LoadedTensorObject {
-                    id: tobj.id.clone(),
-                    geom,
-                    device_buf: None,
-                    host_pinned: None,
-                    raw_bytes: None,
-                    host_bytes: Some(Arc::new(raw)),
-                });
+                let mut lo = empty_loaded_obj(tobj.id.clone(), geom);
+                lo.host_bytes = Some(Arc::new(raw));
+                objects.push(lo);
                 continue;
             }
             let len = usize::try_from(tobj.bytes).map_err(|_| ModelError::ShapeMismatch {
                 name: tobj.id.clone(),
                 detail: "tensor byte size overflows address space".into(),
             })?;
+            if host_mapped_ids.iter().any(|id| tobj.id == *id) {
+                let raw = reader.read_object(ObjectHandle(idx))?;
+                let mut pinned = PinnedHostBuffer::alloc_mapped(ctx, len)?;
+                pinned.as_mut_slice().copy_from_slice(&raw);
+                let mut lo = empty_loaded_obj(tobj.id.clone(), geom);
+                lo.host_pinned = Some(pinned);
+                objects.push(lo);
+                continue;
+            }
             let keep = keep_host_bytes_for_prefix
                 .iter()
                 .any(|p| tobj.id.starts_with(p));
@@ -289,14 +293,10 @@ impl ArtifactWeightStore {
                 let raw = reader.read_object(ObjectHandle(idx))?;
                 let mut dbuf = DeviceBuffer::alloc(ctx, raw.len())?;
                 dbuf.copy_from_host(&raw)?;
-                objects.push(LoadedTensorObject {
-                    id: tobj.id.clone(),
-                    geom,
-                    device_buf: Some(dbuf),
-                    host_pinned: None,
-                    raw_bytes: Some(raw),
-                    host_bytes: None,
-                });
+                let mut lo = empty_loaded_obj(tobj.id.clone(), geom);
+                lo.device_buf = Some(dbuf);
+                lo.raw_bytes = Some(raw);
+                objects.push(lo);
             } else {
                 let dbuf = DeviceBuffer::alloc(ctx, len)?;
                 gpu_jobs.push(GpuUploadJob {
@@ -304,14 +304,9 @@ impl ArtifactWeightStore {
                     logical_offset: tobj.offset,
                     bytes: tobj.bytes,
                 });
-                objects.push(LoadedTensorObject {
-                    id: tobj.id.clone(),
-                    geom,
-                    device_buf: Some(dbuf),
-                    host_pinned: None,
-                    raw_bytes: None,
-                    host_bytes: None,
-                });
+                let mut lo = empty_loaded_obj(tobj.id.clone(), geom);
+                lo.device_buf = Some(dbuf);
+                objects.push(lo);
             }
         }
         stream_upload_gpu_tensors(ctx, reader, gpu_jobs, &mut objects)?;
@@ -393,10 +388,20 @@ impl ArtifactWeightStore {
             });
         }
         let obj_elems: u64 = obj.geom.shape.iter().product();
-        let backing = if let Some(dbuf) = obj.device_buf.as_ref() {
+        let dev_ptr_opt = obj
+            .device_buf
+            .as_ref()
+            .map(DeviceBuffer::as_device_ptr)
+            .or_else(|| {
+                obj.host_pinned
+                    .as_ref()
+                    .map(PinnedHostBuffer::device_ptr)
+                    .filter(|&p| p != 0)
+            });
+        let backing = if let Some(device_ptr) = dev_ptr_opt {
             if part.begin == 0 && part.end == obj_elems && obj.geom.shape == expected_shape {
                 DeviceWeightBacking::Direct {
-                    device_ptr: dbuf.as_device_ptr(),
+                    device_ptr,
                     geom: obj.geom.clone(),
                 }
             } else if obj.geom.layout == QuantLayout::Contiguous {
@@ -404,7 +409,7 @@ impl ArtifactWeightStore {
                 let geom =
                     weight_geometry(obj.geom.format, QuantLayout::Contiguous, expected_shape)?;
                 DeviceWeightBacking::Direct {
-                    device_ptr: dbuf.as_device_ptr() + part.begin * elem_bytes,
+                    device_ptr: device_ptr + part.begin * elem_bytes,
                     geom,
                 }
             } else if expected_shape.len() == 2 && obj.geom.shape.len() == 2 {
@@ -419,7 +424,7 @@ impl ArtifactWeightStore {
                     });
                 }
                 DeviceWeightBacking::QuantizedRowSlice {
-                    parent_ptr: dbuf.as_device_ptr(),
+                    parent_ptr: device_ptr,
                     parent_geom: obj.geom.clone(),
                     row_offset: (part.begin / k) as usize,
                     rows: expected_shape[0] as usize,

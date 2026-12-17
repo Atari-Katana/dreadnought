@@ -257,11 +257,22 @@ def stage_launch(
             if env_def and env_def.lower() != "none":
                 default_art = resolve_user_path(env_def, caller_cwd, ROOT)
             else:
-                default_art = ROOT / "models" / "Qwen3.6-27B-nvfp4.infernix"
+                def_name = "Qwen3.5-9B-nvfp4.infernix"
+                def_sub = "Qwen3.5-9B"
+                home = pathlib.Path.home()
+                cands = [
+                    ROOT / "models" / def_name,
+                    ROOT / "models" / def_sub / def_name,
+                    home / "models" / def_name,
+                    home / "models" / def_sub / def_name,
+                    home / ".infernix-launcher" / "models" / def_name,
+                    home / ".infernix-launcher" / "models" / def_sub / def_name,
+                ]
+                default_art = next((c for c in cands if c.is_file()), home / "models" / def_name)
             if not default_art.is_file():
                 raise RuntimeError(f"Default model artifact missing: {default_art}")
             cmd = [exe, str(default_art), "--host", args.host, "--port", str(port)]
-            if default_art.name == "Qwen3.6-27B-nvfp4.infernix":
+            if default_art.name == def_name:
                 for flag, val in (
                     ("--kv-dtype", "fp8"),
                     ("--max-context", "4096"),
@@ -408,7 +419,7 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
         nargs="?",
         const="__DEFAULT__",
         metavar="MODEL",
-        help="Launch infernix-serve (defaults to Qwen3.6-27B) instead of infernix-launcher",
+        help="Launch infernix-serve (defaults to Qwen3.5-9B) instead of infernix-launcher",
     )
     p.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1)")
     p.add_argument("--port", type=int, help="Bind port (default: 1234 launcher, 1337 serve)")
