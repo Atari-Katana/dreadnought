@@ -24,6 +24,7 @@ pub struct PrefixCacheIndex {
     roots_by_hash: HashMap<(u32, u64), Vec<u32>>,
     root_snapshots: Vec<u32>,
     queue_holds: Vec<u32>,
+    evicted_snapshots: Vec<SnapshotRef>,
     inflation: f64,
     used_host_slabs: u32,
 }
@@ -46,9 +47,14 @@ impl PrefixCacheIndex {
             roots_by_hash: HashMap::new(),
             root_snapshots: Vec::new(),
             queue_holds: Vec::new(),
+            evicted_snapshots: Vec::new(),
             inflation: 0.0,
             used_host_slabs: 0,
         })
+    }
+
+    pub fn drain_evicted(&mut self) -> Vec<SnapshotRef> {
+        std::mem::take(&mut self.evicted_snapshots)
     }
 
     pub fn set_cost(&mut self, cost: CacheCostModel) {
@@ -382,7 +388,15 @@ impl PrefixCacheIndex {
     }
 
     pub fn evict_one_host_snapshot(&mut self, now_ms: u64) -> bool {
-        let held: HashSet<u32> = self.queue_holds.iter().copied().collect();
+        self.evict_one_matching(Some(now_ms))
+    }
+
+    pub fn evict_one_host_snapshot_forced(&mut self) -> bool {
+        self.evict_one_matching(None)
+    }
+
+    fn evict_one_matching(&mut self, now_ms: Option<u64>) -> bool {
+        let held: HashSet<u32> = if now_ms.is_some() { self.queue_holds.iter().copied().collect() } else { HashSet::new() };
         let victim = self
             .snapshots
             .iter()
@@ -390,20 +404,15 @@ impl PrefixCacheIndex {
             .filter(|(i, s)| {
                 s.occupied
                     && s.pins == 0
-                    && !held.contains(&(*i as u32))
-                    && s.tool_hold_until_ms.is_none_or(|t| now_ms >= t)
+                    && now_ms.is_none_or(|ts| !held.contains(&(*i as u32)) && s.tool_hold_until_ms.is_none_or(|t| ts >= t))
             })
             .min_by(|a, b| {
                 a.1.superseded.cmp(&b.1.superseded).reverse().then_with(|| {
-                    a.1.priority
-                        .partial_cmp(&b.1.priority)
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                    a.1.priority.partial_cmp(&b.1.priority).unwrap_or(std::cmp::Ordering::Equal)
                 })
             })
             .map(|(i, _)| i as u32);
-        let Some(v) = victim else {
-            return false;
-        };
+        let Some(v) = victim else { return false; };
         self.inflation = self.inflation.max(self.snapshots[v as usize].priority);
         self.remove_snapshot_idx(v);
         true
@@ -441,17 +450,16 @@ impl PrefixCacheIndex {
     }
 
     fn remove_snapshot_idx(&mut self, s_idx: u32) {
-        let anchor = self.snapshots[s_idx as usize].anchor_node;
-        let slabs = self.snapshots[s_idx as usize].slab_cost_count;
+        let s = &mut self.snapshots[s_idx as usize];
+        let (anchor, slabs, snap_gen) = (s.anchor_node, s.slab_cost_count, s.generation);
+        s.occupied = false;
+        s.generation = snap_gen.wrapping_add(1);
+        s.tail.clear();
+        self.evicted_snapshots.push(SnapshotRef { index: s_idx, generation: snap_gen });
         self.used_host_slabs = self.used_host_slabs.saturating_sub(slabs);
-        self.snapshots[s_idx as usize].occupied = false;
-        self.snapshots[s_idx as usize].generation =
-            self.snapshots[s_idx as usize].generation.wrapping_add(1);
         self.free_snapshots.push(s_idx);
         if anchor != K_NO_ID {
-            self.nodes[anchor as usize]
-                .snapshots
-                .retain(|&x| x != s_idx);
+            self.nodes[anchor as usize].snapshots.retain(|&x| x != s_idx);
         } else {
             self.root_snapshots.retain(|&x| x != s_idx);
         }
@@ -472,13 +480,15 @@ impl PrefixCacheIndex {
             let p = self.nodes[idx as usize].parent;
             let h = self.nodes[idx as usize].lookup_hash;
             self.nodes[idx as usize].occupied = false;
-            self.nodes[idx as usize].generation =
-                self.nodes[idx as usize].generation.wrapping_add(1);
+            self.nodes[idx as usize].generation = self.nodes[idx as usize].generation.wrapping_add(1);
             if p != K_NO_ID {
                 self.nodes[p as usize].children.retain(|&c| c != idx);
             }
             if let Some(list) = self.roots_by_hash.get_mut(&(p, h)) {
                 list.retain(|&c| c != idx);
+                if list.is_empty() {
+                    self.roots_by_hash.remove(&(p, h));
+                }
             }
             self.free_nodes.push(idx);
         }

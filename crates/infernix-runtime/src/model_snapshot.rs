@@ -191,6 +191,24 @@ pub struct HostStateSnapshot {
     pub drafter: Option<DrafterHostSnapshot>,
 }
 
+impl HostStateSnapshot {
+    /// Returns total host-memory bytes retained by this KV/GDN/drafter snapshot.
+    pub fn host_bytes(&self) -> u64 {
+        let kv_bytes: u64 = self.kv_layers.iter().map(KvLayerSnapshot::host_bytes).sum();
+        let gdn_bytes: u64 = self
+            .gdn_layers
+            .iter()
+            .map(|(conv, rec)| conv.len() as u64 + rec.len() as u64)
+            .sum();
+        let hist_bytes = (self.token_history.len() * std::mem::size_of::<i32>()) as u64;
+        let drafter_bytes = self
+            .drafter
+            .as_ref()
+            .map_or(0, DrafterHostSnapshot::host_bytes);
+        kv_bytes + gdn_bytes + hist_bytes + drafter_bytes
+    }
+}
+
 pub(crate) fn capture_gdn(gdns: &[GdnLayerState]) -> RuntimeResult<Vec<(Vec<u8>, Vec<u8>)>> {
     gdns.iter()
         .map(|g| {

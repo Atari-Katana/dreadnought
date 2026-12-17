@@ -4,12 +4,15 @@
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use infernix_core::kv_format::KvCacheStorage;
+use infernix_models::kv_snapshot::KvLayerSnapshot;
 use infernix_models::load_options::SpeculativeBackend;
 use infernix_models::registry::Architecture;
 use infernix_runtime::expert_frames::{
     FramePool, LayerSkewController, calibrate_mult_cost_params, mult_link_factor,
 };
 use infernix_runtime::expert_offload::{LfruPolicy, LfruStep, ResidencyEntry, ResidencyState};
+use infernix_runtime::model_snapshot::HostStateSnapshot;
 use infernix_runtime::prefix_hash::{
     CacheCostModel, TapHint, TapHintKind, TapPlacement, TapPlannerConfig, block_lookup_hashes,
     media_exclusion, plan_taps,
@@ -19,11 +22,12 @@ use infernix_runtime::prefix_persist::{
     PersistedPrefixCache, PersistedSnapshotRecord, kept_ssd_file, load_prefix_cache,
     save_prefix_cache,
 };
+use infernix_runtime::prefix_store::HostPrefixCacheStore;
 use infernix_runtime::speculative::{
     AvailableDrafters, DraftCalibration, NgramProposer, calibrated_draft_length,
     expected_draft_tokens, pair_draft_width, resolve_speculative_backend, verify_draft_chain,
 };
-use infernix_runtime::types::{ResolvedSamplingParameters, SpeculativeOptions};
+use infernix_runtime::types::{FinishReason, ResolvedSamplingParameters, SpeculativeOptions};
 
 #[test]
 fn prefix_hash_tap_planner_and_cost_model() {
@@ -253,4 +257,186 @@ fn offload_residency_lfru_frame_pool_and_speculative_verification() {
     assert_eq!(greedy.accepted_tokens.len(), 2);
     assert_eq!(greedy.accepted_tokens[0].0, 4);
     assert_eq!(greedy.accepted_tokens[1].0, 2);
+}
+
+fn synthetic_host_snapshot(past_len: usize, gdn_bytes: usize, kv_bytes: usize) -> HostStateSnapshot {
+    HostStateSnapshot {
+        past_len,
+        kv_layers: vec![KvLayerSnapshot {
+            storage: KvCacheStorage::BFloat16,
+            n_kv_heads: 4,
+            head_dim: 128,
+            k_data: vec![0u8; kv_bytes / 2],
+            v_data: vec![0u8; kv_bytes - (kv_bytes / 2)],
+            k_scales: Vec::new(),
+            v_scales: Vec::new(),
+        }],
+        gdn_layers: vec![(vec![0u8; gdn_bytes / 4], vec![0u8; gdn_bytes - (gdn_bytes / 4)])],
+        token_history: Vec::new(),
+        drafter: None,
+    }
+}
+
+fn make_test_store(max_snapshots: u32, host_slabs: u32, max_bytes: u64) -> HostPrefixCacheStore {
+    let idx = PrefixCacheIndex::new(PrefixIndexConfig {
+        max_nodes: 2048,
+        max_snapshots,
+        host_slabs,
+        cost: CacheCostModel::default(),
+    })
+    .unwrap();
+    HostPrefixCacheStore::with_budget(idx, max_bytes, 0)
+}
+
+#[test]
+fn prefix_store_reaps_evicted_snapshots_and_enforces_byte_budget() {
+    const MIB: usize = 1024 * 1024;
+    let mut store = make_test_store(16, 128, 4 * MIB as u64);
+
+    for i in 0..100i32 {
+        let toks: Vec<i32> = (0..128).map(|k| i * 1000 + k).collect();
+        let snap = synthetic_host_snapshot(128, 768 * 1024, 256 * 1024);
+        let reason = if i % 2 == 0 {
+            FinishReason::Stop
+        } else {
+            FinishReason::ToolCalls
+        };
+        let sref = store.publish_endpoint(&toks, snap, reason, false, 1_000_000 + i as u64);
+        assert!(sref.is_some(), "publish failed at iteration {i}");
+        assert!(store.used_bytes() <= store.max_bytes());
+        assert_eq!(store.stored_snapshot_count(), store.snapshot_count());
+        assert!(store.stored_snapshot_count() <= 4);
+    }
+}
+
+#[test]
+fn prefix_store_respects_pins_and_handles_oversized_or_duplicate_snapshots() {
+    const MIB: usize = 1024 * 1024;
+    let mut store = make_test_store(8, 64, 2 * MIB as u64);
+
+    let p1: Vec<i32> = (0..128).collect();
+    let p2: Vec<i32> = (1000..1128).collect();
+    let p3: Vec<i32> = (2000..2128).collect();
+
+    let s1 = store
+        .publish_endpoint(&p1, synthetic_host_snapshot(128, MIB, 0), FinishReason::Stop, false, 1000)
+        .unwrap();
+    let s2 = store
+        .publish_endpoint(&p2, synthetic_host_snapshot(128, MIB, 0), FinishReason::Stop, false, 1001)
+        .unwrap();
+    assert!(store.pin_path(s1));
+    assert!(store.pin_path(s2));
+
+    // Both resident snapshots are pinned; admitting a 3rd must fail cleanly without exceeding budget.
+    assert!(
+        store
+            .publish_endpoint(&p3, synthetic_host_snapshot(128, MIB, 0), FinishReason::Stop, false, 1002)
+            .is_none()
+    );
+    assert_eq!(store.used_bytes(), 2 * MIB as u64);
+    assert_eq!(store.stored_snapshot_count(), 2);
+
+    // Unpinning one allows admission and reaps the evicted ref cleanly.
+    assert!(store.unpin_path(s1));
+    let s3 = store
+        .publish_endpoint(&p3, synthetic_host_snapshot(128, MIB, 0), FinishReason::Stop, false, 1003)
+        .unwrap();
+    assert_eq!(store.used_bytes(), 2 * MIB as u64);
+    assert_eq!(store.stored_snapshot_count(), store.snapshot_count());
+
+    // Re-publishing the exact same prefix must not double-count bytes (when headroom exists,
+    // no neighbor is evicted; at cap, unpinned neighbor s2 is evicted and s3 stays 1 * MIB).
+    assert!(store.unpin_path(s2));
+    let s3_dup = store
+        .publish_endpoint(&p3, synthetic_host_snapshot(128, MIB, 0), FinishReason::Stop, false, 1004)
+        .unwrap();
+    assert_eq!(s3_dup, s3);
+    assert_eq!(store.used_bytes(), MIB as u64);
+    assert_eq!(store.stored_snapshot_count(), store.snapshot_count());
+
+    let s3_dup2 = store
+        .publish_endpoint(&p3, synthetic_host_snapshot(128, MIB, 0), FinishReason::Stop, false, 1005)
+        .unwrap();
+    assert_eq!(s3_dup2, s3);
+    assert_eq!(store.used_bytes(), MIB as u64);
+    assert_eq!(store.stored_snapshot_count(), 1);
+
+    // Refill to 2 * MIB with p2 before testing oversized rejection preserves 2 * MIB.
+    store
+        .publish_endpoint(&p2, synthetic_host_snapshot(128, MIB, 0), FinishReason::Stop, false, 1006)
+        .unwrap();
+    assert_eq!(store.used_bytes(), 2 * MIB as u64);
+
+    // Single snapshot larger than max_bytes and zero-budget store both reject without altering state.
+    assert!(
+        store
+            .publish_endpoint(
+                &(3000..3128).collect::<Vec<_>>(),
+                synthetic_host_snapshot(128, 3 * MIB, 0),
+                FinishReason::Stop,
+                false,
+                1005,
+            )
+            .is_none()
+    );
+    assert_eq!(store.used_bytes(), 2 * MIB as u64);
+
+    let mut zero_store = make_test_store(4, 16, 0);
+    assert!(
+        zero_store
+            .publish_endpoint(&p1, synthetic_host_snapshot(128, 1024, 0), FinishReason::Stop, false, 1000)
+            .is_none()
+    );
+    assert_eq!(zero_store.used_bytes(), 0);
+}
+
+#[test]
+fn prefix_store_stop_without_grammar_uses_short_hold_not_tool_hold() {
+    let mut store = make_test_store(8, 64, 1024 * 1024);
+    let now_ms = 1_000_000u64;
+
+    let p_stop: Vec<i32> = (0..128).collect();
+    store
+        .publish_endpoint(
+            &p_stop,
+            synthetic_host_snapshot(128, 1024, 0),
+            FinishReason::Stop,
+            false,
+            now_ms,
+        )
+        .unwrap();
+    // next_turn_quiet_ms defaults to 150ms, so +500ms evicts plain Stop cleanly.
+    assert!(store.index_mut().evict_one_host_snapshot(now_ms + 500));
+    store.reap_evicted();
+    assert_eq!(store.stored_snapshot_count(), 0);
+
+    // ToolCalls and grammar-constrained Stop both keep the 30s tool_call_hold_ms.
+    let p_tool: Vec<i32> = (1000..1128).collect();
+    store
+        .publish_endpoint(
+            &p_tool,
+            synthetic_host_snapshot(128, 1024, 0),
+            FinishReason::ToolCalls,
+            false,
+            now_ms,
+        )
+        .unwrap();
+    assert!(!store.index_mut().evict_one_host_snapshot(now_ms + 500));
+    assert!(store.index_mut().evict_one_host_snapshot(now_ms + 60_000));
+    store.reap_evicted();
+
+    let p_grammar: Vec<i32> = (2000..2128).collect();
+    store
+        .publish_endpoint(
+            &p_grammar,
+            synthetic_host_snapshot(128, 1024, 0),
+            FinishReason::Stop,
+            true,
+            now_ms,
+        )
+        .unwrap();
+    assert!(!store.index_mut().evict_one_host_snapshot(now_ms + 500));
+    assert!(store.index_mut().evict_one_host_snapshot(now_ms + 60_000));
+    store.reap_evicted();
+    assert_eq!(store.stored_snapshot_count(), 0);
 }

@@ -24,6 +24,18 @@ pub struct DrafterHostSnapshot {
     pub f_ring: Option<Vec<u8>>,
 }
 
+impl DrafterHostSnapshot {
+    /// Returns total host-memory bytes retained by this drafter snapshot.
+    pub fn host_bytes(&self) -> u64 {
+        self.kv_layers
+            .iter()
+            .map(KvLayerSnapshot::host_bytes)
+            .sum::<u64>()
+            + self.last_target_hidden.as_ref().map_or(0, |v| v.len() as u64)
+            + self.f_ring.as_ref().map_or(0, |v| v.len() as u64)
+    }
+}
+
 pub fn copy_buf_host(b: &DeviceBuffer) -> ModelResult<Vec<u8>> {
     let mut v = vec![0u8; b.bytes()];
     if !v.is_empty() {

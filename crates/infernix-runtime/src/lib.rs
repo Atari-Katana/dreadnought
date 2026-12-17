@@ -15,6 +15,7 @@ pub mod model_snapshot;
 pub mod prefix_hash;
 pub mod prefix_index;
 pub mod prefix_persist;
+pub mod prefix_store;
 pub mod prefix_types;
 pub mod sampling;
 pub mod scheduler;

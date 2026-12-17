@@ -1,14 +1,13 @@
 //! Dedicated CUDA worker thread loop: admission, scoring jobs, cancellation,
 //! multi-lane prefill/decode coordination, and prefix-cache snapshot publishing.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Instant;
 
 use infernix_core::cuda::{CudaContext, CudaStream};
-use infernix_core::kv_format::PAGED_KV_PAGE_SIZE;
 use infernix_models::load_options::LoadOptions;
 
 use crate::error::{RuntimeError, RuntimeResult};
@@ -16,8 +15,9 @@ use crate::lane_exec::{ActiveLane, decode_one_lane, init_active_lane, run_prefil
 pub use crate::lane_exec::{
     LogitsJob, LogitsTx, QueuedGeneration, ScoreJob, ScoreTx, WorkerQueue, WorkerShared,
 };
-use crate::model_program::{HostStateSnapshot, LaneState, LoadedModel};
-use crate::prefix_index::{PrefixCacheIndex, SnapshotKind, SnapshotRef};
+use crate::model_program::{LaneState, LoadedModel};
+use crate::prefix_index::PrefixCacheIndex;
+use crate::prefix_store::HostPrefixCacheStore;
 use crate::scheduler::{RequestSlotState, ScheduledRequest, Scheduler};
 use crate::speculative::{DraftCalibration, NgramProposer};
 use crate::types::{
@@ -30,8 +30,7 @@ pub struct EngineWorkerState {
     max_seq: usize,
     shared: Arc<WorkerShared>,
     scheduler: Scheduler,
-    prefix_index: PrefixCacheIndex,
-    snapshots: HashMap<SnapshotRef, HostStateSnapshot>,
+    prefix_cache: HostPrefixCacheStore,
     ngram: NgramProposer,
     calibration: DraftCalibration,
     slots: Vec<Option<ActiveLane>>,
@@ -67,7 +66,11 @@ impl EngineWorkerState {
                     for _ in 0..conc {
                         slots.push(None);
                     }
-                    let prefix_index = PrefixCacheIndex::new(Default::default())?;
+                    let prefix_cache = HostPrefixCacheStore::new(
+                        PrefixCacheIndex::new(Default::default())?,
+                        opts.host_cache_bytes,
+                        opts.ram_free_bytes,
+                    );
                     let ngram = NgramProposer::new(
                         opts.speculative.ngram_min_match.max(2),
                         opts.speculative.ngram_draft_tokens,
@@ -81,8 +84,7 @@ impl EngineWorkerState {
                             max_seq,
                             shared: Arc::clone(&shared),
                             scheduler: Scheduler::default(),
-                            prefix_index,
-                            snapshots: HashMap::new(),
+                            prefix_cache,
                             ngram,
                             calibration: DraftCalibration::default(),
                             slots,
@@ -164,6 +166,7 @@ impl EngineWorkerState {
             self.publish_slots_snapshot();
         }
         let _ = self.stream.synchronize();
+        self.prefix_cache.clear();
         self.slots.clear();
         self.lane_pool.clear();
     }
@@ -250,6 +253,7 @@ impl EngineWorkerState {
             };
 
             let (lane_idx, g) = next_req;
+            let (prefix_index, snapshots) = self.prefix_cache.index_and_snapshots_mut();
             match init_active_lane(
                 g.id,
                 g.admission_bypasses,
@@ -262,8 +266,8 @@ impl EngineWorkerState {
                 &self.model,
                 self.max_seq,
                 &mut self.lane_pool,
-                &mut self.prefix_index,
-                &self.snapshots,
+                prefix_index,
+                snapshots,
                 &self.shared.stats,
             ) {
                 Ok(active) => {
@@ -289,7 +293,7 @@ impl EngineWorkerState {
         for i in to_drop {
             if let Some(a) = self.slots[i].take() {
                 if let Some(sr) = a.pinned_snap {
-                    self.prefix_index.unpin_path(sr);
+                    self.prefix_cache.unpin_path(sr);
                 }
                 self.scheduler.finished(a.sched.id);
                 crate::lane_beacon::record_lane_stats(&self.shared.stats, true, a.beacon);
@@ -352,7 +356,7 @@ impl EngineWorkerState {
             Err(e) => {
                 let taken = self.slots[lane_idx as usize].take().unwrap();
                 if let Some(sr) = taken.pinned_snap {
-                    self.prefix_index.unpin_path(sr);
+                    self.prefix_cache.unpin_path(sr);
                 }
                 self.scheduler.finished(taken.sched.id);
                 let _ = taken.done_tx.send(Err(e));
@@ -381,7 +385,7 @@ impl EngineWorkerState {
             ) {
                 let taken = self.slots[lane_idx].take().unwrap();
                 if let Some(sr) = taken.pinned_snap {
-                    self.prefix_index.unpin_path(sr);
+                    self.prefix_cache.unpin_path(sr);
                 }
                 self.scheduler.finished(taken.sched.id);
                 let _ = taken.done_tx.send(Err(err));
@@ -399,7 +403,7 @@ impl EngineWorkerState {
             }
             let a = self.slots[idx].take().unwrap();
             if let Some(sr) = a.pinned_snap {
-                self.prefix_index.unpin_path(sr);
+                self.prefix_cache.unpin_path(sr);
             }
             self.scheduler.finished(a.sched.id);
             let completion_count = a.generated.len() as u32;
@@ -424,35 +428,19 @@ impl EngineWorkerState {
                 .prefix_min_tokens
                 .max(2);
             if a.req.allow_prefix_reuse
+                && self.prefix_cache.max_bytes() > 0
                 && a.lane_state.past_len() >= min_p
                 && let Ok(snap) = a.lane_state.capture_snapshot(&self.stream)
             {
                 let snap_len = snap.past_len.min(a.full_hist.len());
-                if snap_len >= min_p
-                    && let Ok(sref) = self.prefix_index.publish_snapshot(
+                if snap_len >= min_p {
+                    self.prefix_cache.publish_endpoint(
                         &a.full_hist[..snap_len],
-                        &[],
-                        SnapshotKind::Endpoint,
-                        (snap_len.div_ceil(PAGED_KV_PAGE_SIZE as usize)).max(1) as u32,
-                    )
-                {
-                    let now_ms = PrefixCacheIndex::now_epoch_ms();
-                    match finish_reason {
-                        FinishReason::ToolCalls => {
-                            self.prefix_index.hold_for_tool_call(sref, now_ms);
-                        }
-                        FinishReason::Stop => {
-                            if a.req.compiled_grammar.is_some()
-                                || !a.req.stop.stop_sequences.is_empty()
-                            {
-                                self.prefix_index.hold_for_tool_call(sref, now_ms);
-                            } else {
-                                self.prefix_index.hold_for_next_turn(sref, now_ms);
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.snapshots.insert(sref, snap);
+                        snap,
+                        finish_reason,
+                        a.req.compiled_grammar.is_some(),
+                        PrefixCacheIndex::now_epoch_ms(),
+                    );
                 }
             }
 

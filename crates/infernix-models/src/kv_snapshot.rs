@@ -18,6 +18,13 @@ pub struct KvLayerSnapshot {
     pub v_scales: Vec<u8>,
 }
 
+impl KvLayerSnapshot {
+    /// Returns total host-memory bytes retained by this layer's KV data and scale buffers.
+    pub fn host_bytes(&self) -> u64 {
+        (self.k_data.len() + self.v_data.len() + self.k_scales.len() + self.v_scales.len()) as u64
+    }
+}
+
 /// Captures active KV data and scale pages up to `past_len` into host buffers.
 pub fn capture_kv_layers(
     kvs: &[PagedKvLayer],
